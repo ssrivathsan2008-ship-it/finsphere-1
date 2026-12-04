@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.log
+*.db
+*.db-shm
+*.db-wal
+.pytest_cache/
+GreenArb-main/
+GreenArb/
+.DS_Store
+Thumbs.db
+finsphere/data/*.db-shm
+finsphere/data/*.db-wal
