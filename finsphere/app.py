@@ -12,7 +12,8 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from finsphere.database.db import execute_query, init_db
+from finsphere.database.db import execute_query, get_backend_info, init_db
+from finsphere.database.supabase_sync import is_supabase_rest_configured, sync_to_supabase
 from finsphere.modules.auth import (
     AuthContext,
     authenticate_profile,
@@ -105,11 +106,26 @@ def main() -> None:
         )
         ledger_cls = "fs-sidebar-count-pos" if recon["mismatch_count"] == 0 else "fs-sidebar-count-neg"
         ledger_txt = f"{recon['mismatch_count']} mismatches"
+        backend_info = get_backend_info()
+        rest_ready = is_supabase_rest_configured()
+        if backend_info["backend"] == "supabase_postgres":
+            backend_label = backend_info["label"]
+            backend_cls = "fs-sidebar-count-pos"
+        elif rest_ready:
+            backend_label = "SQLite + Supabase HTTPS"
+            backend_cls = "fs-sidebar-count-pos"
+        else:
+            backend_label = backend_info["label"]
+            backend_cls = ""
 
         st.markdown(
             f"""
             <div class="fs-sidebar-card">
                 <div class="fs-label">Live Status</div>
+                <div class="fs-sidebar-row">
+                    <span>Backend</span>
+                    <span class="fs-sidebar-count {backend_cls}">{html.escape(backend_label)}</span>
+                </div>
                 <div class="fs-sidebar-row">
                     <span>Active Alerts</span>
                     <span class="fs-sidebar-count {alert_cls}">{active_alerts_cnt}</span>
@@ -168,6 +184,15 @@ def main() -> None:
                     st.toast(f"Unlocked {selected_role.title()} profile")
                     st.rerun()
                 except (PermissionError, ValueError) as exc:
+                    st.error(str(exc))
+
+        if rest_ready:
+            if st.button("Sync to Supabase (HTTPS)", use_container_width=True):
+                try:
+                    res = sync_to_supabase()
+                    total = sum(res["synced_rows"].values())
+                    st.toast(f"Synced {total} rows to Supabase over HTTPS")
+                except Exception as exc:
                     st.error(str(exc))
 
         if st.button("Reset Demo Data", use_container_width=True):

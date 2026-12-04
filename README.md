@@ -88,6 +88,20 @@ python run_finsphere.py
 
 ---
 
+## Connecting to Supabase
+
+FinSphere supports two Supabase integration paths:
+
+1. **Direct Supabase Postgres (`DATABASE_URL`)** — uses `psycopg` connection pooling (`prepare_threshold=None` for PgBouncer transaction pooling, `SERIALIZABLE` transactions). Ideal on Streamlit Cloud or any network allowing outbound TCP ports `5432`/`6543`.
+2. **HTTPS Port 443 Data API (`SUPABASE_URL` + `SUPABASE_KEY`)** — syncs all 14 tables to Supabase over HTTPS port `443` when outbound Postgres TCP ports `5432`/`6543` are blocked by a local firewall.
+
+### Setup
+1. Apply [supabase/migrations/20261204000001_init_finsphere.sql](supabase/migrations/20261204000001_init_finsphere.sql) in your Supabase **SQL Editor** (creates all 14 tables with `BIGINT` paise columns, indexed foreign keys, append-only `audit_log` triggers, and Row Level Security enabled with `anon`/`authenticated` Data API table access revoked).
+2. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` (git-ignored) and set either `DATABASE_URL` (for direct Postgres) or `SUPABASE_URL` + `SUPABASE_KEY` (server-side `service_role` / secret key for HTTPS 443 sync).
+3. Run `python scripts/reset_demo.py` and `python -m streamlit run finsphere/app.py`.
+
+---
+
 ## Default Profile PINs
 
 Switch profiles in the sidebar under **Profile Access** and unlock with the 4-digit PIN (stored as salted PBKDF2-HMAC-SHA256 hashes):

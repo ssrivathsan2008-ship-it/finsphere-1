@@ -81,7 +81,7 @@ def get_learned_rules(conn: Optional[sqlite3.Connection] = None) -> List[Dict[st
         if conn is not None:
             return [dict(r) for r in conn.execute(query).fetchall()]
         return execute_query(query)
-    except sqlite3.OperationalError:
+    except Exception:
         return []
 
 

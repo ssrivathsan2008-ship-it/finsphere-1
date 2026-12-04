@@ -256,7 +256,7 @@ def get_budgets(account_id: str = "ACC-PERS-01", month_year: Optional[str] = Non
     """
     if not month_year:
         month_year = datetime.now().strftime("%Y-%m")
-    return execute_query(
+    rows = execute_query(
         """SELECT b.id, b.account_id, b.category, b.month_year, b.allocated_amount,
                   MAX(0, COALESCE((
                       SELECT -SUM(t.amount)
@@ -272,6 +272,7 @@ def get_budgets(account_id: str = "ACC-PERS-01", month_year: Optional[str] = Non
            ORDER BY b.allocated_amount DESC""",
         (account_id, month_year),
     )
+    return [{**r, "spent_amount": int(r["spent_amount"]), "allocated_amount": int(r["allocated_amount"])} for r in rows]
 
 
 def set_budget(

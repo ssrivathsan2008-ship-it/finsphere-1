@@ -1,23 +1,43 @@
 """
 FinSphere AI - Database Management Layer
-Handles SQLite initialization, atomic BEGIN IMMEDIATE transactions,
-schema versioning, idempotency records, and append-only audit logging.
-All monetary columns are stored as INTEGER paise (1 INR = 100 paise).
+Supports dual backends:
+1. Supabase Postgres (when SUPABASE_DB_URL or DATABASE_URL is configured via env or .streamlit/secrets.toml)
+2. Local SQLite in WAL mode (default fallback and isolated pytest fixture mode)
+
+All monetary columns are stored as integer paise (1 INR = 100 paise).
 """
 
-import json
-import os
-import sqlite3
-import uuid
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, Generator, List, Optional
+import json
+import os
+import re
+import sqlite3
+import tomllib
+from typing import Any, Dict, Generator, List, Optional, Sequence
+from urllib.parse import urlparse
+import uuid
 
 DB_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 DB_PATH = os.path.join(DB_DIR, "finsphere.db")
+MIGRATION_SQL_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+    "supabase",
+    "migrations",
+    "20261204000001_init_finsphere.sql",
+)
+SECRETS_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+    ".streamlit",
+    "secrets.toml",
+)
 SCHEMA_VERSION = 5
 
 _OVERRIDE_DB_PATH: Optional[str] = None
+_PG_POOL: Any = None
+_PG_POOL_DSN: Optional[str] = None
+
+DatabaseError = sqlite3.DatabaseError
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -240,6 +260,65 @@ def set_db_path(path: Optional[str]) -> None:
     _OVERRIDE_DB_PATH = path
 
 
+def _read_secrets_database_url() -> Optional[str]:
+    if not os.path.exists(SECRETS_PATH):
+        return None
+    try:
+        with open(SECRETS_PATH, "rb") as fh:
+            data = tomllib.load(fh)
+        for key in ("SUPABASE_DB_URL", "DATABASE_URL"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        pg_section = data.get("postgres") or data.get("supabase")
+        if isinstance(pg_section, dict):
+            for key in ("db_url", "database_url", "url"):
+                val = pg_section.get(key)
+                if isinstance(val, str) and val.strip() and val.strip().startswith("postgres"):
+                    return val.strip()
+    except Exception:
+        return None
+    return None
+
+
+def get_database_url() -> Optional[str]:
+    """
+    Resolve Supabase Postgres DSN if configured and not overridden by a SQLite test path.
+    """
+    if _OVERRIDE_DB_PATH or os.environ.get("FINSPHERE_DB_PATH"):
+        return None
+    dsn = (os.environ.get("SUPABASE_DB_URL") or os.environ.get("DATABASE_URL") or "").strip()
+    if not dsn:
+        dsn = _read_secrets_database_url() or ""
+    if not dsn or "[YOUR-" in dsn or "[DB-PASSWORD]" in dsn:
+        return None
+    if ("supabase.co" in dsn or "supabase.com" in dsn) and "sslmode=" not in dsn:
+        sep = "&" if "?" in dsn else "?"
+        dsn = f"{dsn}{sep}sslmode=require"
+    return dsn
+
+
+def is_postgres() -> bool:
+    return bool(get_database_url())
+
+
+def get_backend_info() -> Dict[str, str]:
+    dsn = get_database_url()
+    if dsn:
+        parsed = urlparse(dsn)
+        host = parsed.hostname or "supabase"
+        return {
+            "backend": "supabase_postgres",
+            "label": "Supabase Postgres",
+            "target": host,
+        }
+    return {
+        "backend": "sqlite",
+        "label": "Local SQLite",
+        "target": get_db_path(),
+    }
+
+
 def get_db_path() -> str:
     """Resolve active SQLite database path and ensure its parent directory exists."""
     path = _OVERRIDE_DB_PATH or os.environ.get("FINSPHERE_DB_PATH") or DB_PATH
@@ -249,13 +328,137 @@ def get_db_path() -> str:
     return path
 
 
+def translate_sql_to_postgres(query: str) -> str:
+    """
+    Translate FinSphere SQLite-style queries (? placeholders, INSERT OR IGNORE, MAX(0, ...))
+    into PostgreSQL-compatible SQL while preserving ? inside single-quoted string literals.
+    """
+    sql = query.strip()
+    insert_or_ignore = bool(re.match(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", sql, flags=re.IGNORECASE))
+    if insert_or_ignore:
+        sql = re.sub(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", sql, count=1, flags=re.IGNORECASE)
+
+    sql = re.sub(r"\bMAX\s*\(\s*0\s*,", "GREATEST(0,", sql, flags=re.IGNORECASE)
+
+    out: List[str] = []
+    in_single = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == "?" and not in_single:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    translated = "".join(out)
+
+    if insert_or_ignore and "ON CONFLICT" not in translated.upper():
+        if translated.endswith(";"):
+            translated = translated[:-1] + " ON CONFLICT DO NOTHING;"
+        else:
+            translated = translated + " ON CONFLICT DO NOTHING"
+    return translated
+
+
+class _PgCompatCursor:
+    def __init__(self, cur: Any):
+        self._cur = cur
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cur.rowcount)
+
+    def fetchone(self) -> Optional[Dict[str, Any]]:
+        return self._cur.fetchone()
+
+    def fetchall(self) -> List[Dict[str, Any]]:
+        return list(self._cur.fetchall())
+
+
+class _PgCompatConnection:
+    """Thin adapter exposing sqlite3-like execute/executemany/cursor on a psycopg connection."""
+
+    def __init__(self, raw_conn: Any):
+        self._conn = raw_conn
+
+    def cursor(self) -> "_PgCompatConnection":
+        return self
+
+    def execute(self, query: str, params: Sequence[Any] = ()) -> _PgCompatCursor:
+        pg_sql = translate_sql_to_postgres(query)
+        cur = self._conn.execute(pg_sql, tuple(params) if params else None)
+        return _PgCompatCursor(cur)
+
+    def executemany(self, query: str, params_seq: Sequence[Sequence[Any]]) -> None:
+        pg_sql = translate_sql_to_postgres(query)
+        with self._conn.cursor() as cur:
+            cur.executemany(pg_sql, [tuple(p) for p in params_seq])
+
+
+def _get_pg_pool(dsn: str) -> Any:
+    global _PG_POOL, _PG_POOL_DSN
+    if _PG_POOL is not None and _PG_POOL_DSN == dsn:
+        return _PG_POOL
+
+    try:
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
+    except ImportError as exc:
+        raise ImportError(
+            "Supabase Postgres requires psycopg[binary] and psycopg-pool. "
+            "Install with: python -m pip install 'psycopg[binary]' psycopg-pool"
+        ) from exc
+
+    if _PG_POOL is not None:
+        try:
+            _PG_POOL.close()
+        except Exception:
+            pass
+
+    _PG_POOL = ConnectionPool(
+        conninfo=dsn,
+        min_size=1,
+        max_size=8,
+        timeout=8.0,
+        kwargs={
+            "row_factory": dict_row,
+            "prepare_threshold": None,  # Required for PgBouncer transaction-mode pooling
+            "autocommit": True,
+            "connect_timeout": 5,
+        },
+    )
+    _PG_POOL_DSN = dsn
+    return _PG_POOL
+
+
 @contextmanager
-def transaction() -> Generator[sqlite3.Connection, None, None]:
+def transaction() -> Generator[Any, None, None]:
     """
     Atomic write transaction context manager:
-    opens a single connection, executes BEGIN IMMEDIATE, commits on clean exit,
-    and rolls back on any exception.
+    - On SQLite: single connection, BEGIN IMMEDIATE, COMMIT/ROLLBACK.
+    - On Supabase Postgres: pooled connection, BEGIN ISOLATION LEVEL SERIALIZABLE, COMMIT/ROLLBACK.
     """
+    dsn = get_database_url()
+    if dsn:
+        pool = _get_pg_pool(dsn)
+        with pool.connection() as raw_conn:
+            raw_conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE;")
+            try:
+                yield _PgCompatConnection(raw_conn)
+                raw_conn.execute("COMMIT;")
+            except Exception:
+                raw_conn.execute("ROLLBACK;")
+                raise
+        return
+
     conn = sqlite3.connect(get_db_path(), isolation_level=None, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -272,14 +475,14 @@ def transaction() -> Generator[sqlite3.Connection, None, None]:
 
 
 @contextmanager
-def get_db_connection() -> Generator[sqlite3.Connection, None, None]:
-    """Read/write connection context manager backed by an immediate transaction."""
+def get_db_connection() -> Generator[Any, None, None]:
+    """Read/write connection context manager backed by an atomic transaction."""
     with transaction() as conn:
         yield conn
 
 
 def log_audit(
-    conn: sqlite3.Connection,
+    conn: Any,
     actor: str,
     action: str,
     entity: str,
@@ -299,7 +502,7 @@ def log_audit(
 
 
 def get_idempotent_result(
-    conn: sqlite3.Connection,
+    conn: Any,
     idempotency_key: Optional[str],
     operation: str,
 ) -> Optional[Any]:
@@ -320,7 +523,7 @@ def get_idempotent_result(
 
 
 def save_idempotent_result(
-    conn: sqlite3.Connection,
+    conn: Any,
     idempotency_key: Optional[str],
     operation: str,
     result: Any,
@@ -336,7 +539,7 @@ def save_idempotent_result(
 
 
 def _needs_schema_recreate(path: str) -> bool:
-    """Detect legacy pre-paise schema (user_version < SCHEMA_VERSION) on existing DB files."""
+    """Detect legacy SQLite schema (user_version < SCHEMA_VERSION) on existing DB files."""
     if not os.path.exists(path) or os.path.getsize(path) == 0:
         return False
     conn = sqlite3.connect(path)
@@ -350,10 +553,57 @@ def _needs_schema_recreate(path: str) -> bool:
         conn.close()
 
 
+def _init_postgres(force_recreate: bool = False) -> None:
+    dsn = get_database_url()
+    if not dsn:
+        return
+    pool = _get_pg_pool(dsn)
+    with pool.connection() as raw_conn:
+        exists_row = raw_conn.execute("SELECT to_regclass('public.accounts') AS tbl;").fetchone()
+        if not exists_row or exists_row["tbl"] is None:
+            with open(MIGRATION_SQL_PATH, "r", encoding="utf-8") as fh:
+                migration_sql = fh.read()
+            raw_conn.execute("BEGIN;")
+            try:
+                raw_conn.execute(migration_sql)
+                raw_conn.execute("COMMIT;")
+            except Exception:
+                raw_conn.execute("ROLLBACK;")
+                raise
+        elif force_recreate:
+            raw_conn.execute("BEGIN;")
+            try:
+                raw_conn.execute("ALTER TABLE public.audit_log DISABLE TRIGGER ALL;")
+                raw_conn.execute(
+                    """TRUNCATE TABLE
+                       public.payments, public.learned_rules, public.idempotency_keys,
+                       public.audit_log, public.ai_alerts, public.business_inventory,
+                       public.business_invoices, public.profiles, public.category_limits,
+                       public.family_approvals, public.savings_goals, public.budgets,
+                       public.transactions, public.accounts
+                       CASCADE;"""
+                )
+                raw_conn.execute("ALTER TABLE public.audit_log ENABLE TRIGGER ALL;")
+                raw_conn.execute("COMMIT;")
+            except Exception:
+                raw_conn.execute("ROLLBACK;")
+                raise
+
+    with transaction() as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()
+        if int(row["cnt"]) == 0:
+            from finsphere.database.seed_data import populate_seed_data
+            populate_seed_data(conn)
+
+
 def init_db(force_recreate: bool = False, db_path: Optional[str] = None) -> None:
-    """Initialize SQLite tables and populate seed data if empty."""
+    """Initialize database tables and populate seed data if empty."""
     if db_path is not None:
         set_db_path(db_path)
+
+    if get_database_url():
+        _init_postgres(force_recreate=force_recreate)
+        return
 
     active_path = get_db_path()
     if force_recreate or _needs_schema_recreate(active_path):
@@ -382,6 +632,14 @@ def init_db(force_recreate: bool = False, db_path: Optional[str] = None) -> None
 
 def execute_query(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
     """Execute a read-only query and return list of dictionaries."""
+    dsn = get_database_url()
+    if dsn:
+        pool = _get_pg_pool(dsn)
+        pg_sql = translate_sql_to_postgres(query)
+        with pool.connection() as raw_conn:
+            rows = raw_conn.execute(pg_sql, params or None).fetchall()
+            return [dict(row) for row in rows]
+
     conn = sqlite3.connect(get_db_path(), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON;")

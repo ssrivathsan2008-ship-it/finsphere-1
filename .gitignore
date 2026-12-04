@@ -8,6 +8,8 @@ env/
 *.db
 *.db-shm
 *.db-wal
+.env
+.streamlit/secrets.toml
 .pytest_cache/
 GreenArb-main/
 GreenArb/
