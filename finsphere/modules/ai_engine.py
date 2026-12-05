@@ -17,7 +17,7 @@ import sqlite3
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from finsphere.database.db import (
     execute_query,
@@ -90,9 +90,13 @@ def learn_categorization_rule(
     category: str,
     match_type: str = "merchant",
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Any, str]] = "user",
 ) -> str:
     """Persist a user correction rule (merchant/keyword -> category) in learned_rules."""
+    from finsphere.modules.auth import Actor, actor_audit_str, resolve_service_actor
+
+    act = resolve_service_actor(actor) if isinstance(actor, Actor) else None
+    audit_actor = actor_audit_str(actor, act)
     cleaned = pattern.strip().lower()
     if not cleaned:
         raise ValueError("Pattern cannot be empty")
@@ -118,7 +122,7 @@ def learn_categorization_rule(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="learn_categorization_rule",
             entity="learned_rule",
             entity_id=actual_id,
@@ -639,6 +643,7 @@ def detect_shortfall(
                 break
 
     covered_total = sum(int(i["amount"]) for i in recommended)
+    overdue_list = [inv for inv in receivables if inv.get("status") == "overdue"]
     return {
         "has_shortfall": True,
         "date": shortfall_date,
@@ -646,5 +651,6 @@ def detect_shortfall(
         "projected_balance": int(first_bad["projected_balance"]),
         "lower_bound": int(first_bad["lower_bound"]),
         "recommended_invoices": recommended,
+        "overdue_invoices": overdue_list,
         "covered": covered_total >= shortfall_amount,
     }

@@ -7,7 +7,7 @@ and handles duplicate Confirm/Dismiss and category correction workflows.
 
 from datetime import datetime
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 import uuid
 
 from finsphere.database.db import (
@@ -18,6 +18,13 @@ from finsphere.database.db import (
 )
 from finsphere.exceptions import InsufficientFunds
 from finsphere.modules.ai_engine import detect_anomalies, detect_duplicates
+from finsphere.modules.auth import (
+    Actor,
+    actor_audit_str,
+    require_access_to_account,
+    require_role,
+    resolve_service_actor,
+)
 from finsphere.money import fmt_inr
 
 
@@ -217,12 +224,15 @@ def emit_post_insert_alerts(
 def dismiss_duplicate(
     tx_id: str,
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> Dict[str, Any]:
     """
     Dismiss a duplicate flag on a 'flagged' transaction, restoring it to 'completed',
     applying its balance effect (with overdraft check), and dismissing the alert.
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    audit_actor = actor_audit_str(actor, act)
     with transaction() as conn:
         cached = get_idempotent_result(conn, idempotency_key, "pipeline.dismiss_duplicate")
         if cached is not None:
@@ -231,6 +241,7 @@ def dismiss_duplicate(
         tx = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not tx:
             raise ValueError(f"Transaction not found: {tx_id}")
+        require_access_to_account(act, tx["account_id"])
         if tx["status"] != "flagged":
             raise ValueError(f"Transaction {tx_id} is not flagged (status={tx['status']!r})")
 
@@ -264,7 +275,7 @@ def dismiss_duplicate(
         result = {"tx_id": tx_id, "status": "completed", "amount": amt}
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="dismiss_duplicate",
             entity="transaction",
             entity_id=tx_id,
@@ -278,12 +289,15 @@ def confirm_duplicate(
     tx_id: str,
     reason: str = "Confirmed duplicate charge",
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> Dict[str, Any]:
     """
     Confirm a duplicate transaction and post an offsetting reversal row.
     Works for both newly flagged ('flagged') transactions and already completed duplicates.
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    audit_actor = actor_audit_str(actor, act)
     with transaction() as conn:
         cached = get_idempotent_result(conn, idempotency_key, "pipeline.confirm_duplicate")
         if cached is not None:
@@ -292,6 +306,7 @@ def confirm_duplicate(
         tx = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not tx:
             raise ValueError(f"Transaction not found: {tx_id}")
+        require_access_to_account(act, tx["account_id"])
         if tx["status"] not in ("flagged", "completed"):
             raise ValueError(f"Cannot confirm duplicate in status {tx['status']!r}")
 
@@ -360,7 +375,7 @@ def confirm_duplicate(
         }
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="confirm_duplicate",
             entity="transaction",
             entity_id=rev_id,
@@ -376,12 +391,15 @@ def correct_transaction_category(
     learn_rule: bool = True,
     pattern: Optional[str] = None,
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> Dict[str, Any]:
     """
     Corrects a completed transaction's category via reversal + re-posted row (ledger rows
     are never edited) and saves the merchant/keyword mapping into learned_rules.
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    audit_actor = actor_audit_str(actor, act)
     if not new_category or not new_category.strip():
         raise ValueError("New category cannot be empty")
     clean_cat = new_category.strip()
@@ -394,6 +412,7 @@ def correct_transaction_category(
         orig = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not orig:
             raise ValueError(f"Transaction not found: {tx_id}")
+        require_access_to_account(act, orig["account_id"])
         if orig["status"] != "completed":
             raise ValueError(f"Only completed transactions can be recategorized (status={orig['status']!r})")
         existing_rev = conn.execute(
@@ -478,7 +497,7 @@ def correct_transaction_category(
         }
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="correct_transaction_category",
             entity="transaction",
             entity_id=repost_id,

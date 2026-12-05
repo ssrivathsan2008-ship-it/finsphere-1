@@ -6,18 +6,26 @@ All monetary values are integer paise (1 INR = 100 paise).
 """
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 import uuid
 
 from finsphere.database.db import (
     execute_query,
     get_idempotent_result,
+    lock_accounts,
     log_audit,
     save_idempotent_result,
     transaction,
 )
 from finsphere.exceptions import InsufficientFunds
 from finsphere.modules.ai_engine import intelligent_categorize
+from finsphere.modules.auth import (
+    Actor,
+    actor_audit_str,
+    require_access_to_account,
+    require_role,
+    resolve_service_actor,
+)
 from finsphere.modules.pipeline import (
     check_budget_and_alert,
     emit_post_insert_alerts,
@@ -25,12 +33,23 @@ from finsphere.modules.pipeline import (
 )
 
 
-def get_personal_account(account_id: str = "ACC-PERS-01") -> Optional[Dict[str, Any]]:
+def get_personal_account(
+    account_id: str = "ACC-PERS-01",
+    actor: Optional[Actor] = None,
+) -> Optional[Dict[str, Any]]:
+    act = resolve_service_actor(actor)
+    require_access_to_account(act, account_id)
     rows = execute_query("SELECT * FROM accounts WHERE id = ?", (account_id,))
     return rows[0] if rows else None
 
 
-def get_transactions(account_id: str = "ACC-PERS-01", limit: int = 100) -> List[Dict[str, Any]]:
+def get_transactions(
+    account_id: str = "ACC-PERS-01",
+    limit: int = 100,
+    actor: Optional[Actor] = None,
+) -> List[Dict[str, Any]]:
+    act = resolve_service_actor(actor)
+    require_access_to_account(act, account_id)
     return execute_query(
         "SELECT * FROM transactions WHERE account_id = ? ORDER BY date DESC LIMIT ?",
         (account_id, limit),
@@ -47,13 +66,17 @@ def add_transaction(
     payment_method: str = "UPI",
     tx_date: Optional[str] = None,
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> Dict[str, Any]:
     """
     Atomically adds a transaction (amount in integer paise), enforces overdraft protection
     on expenses, runs duplicate/anomaly/budget checks, and emits deduplicated ai_alerts.
     Duplicates are saved with status='flagged' (requiring Confirm or Dismiss).
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    require_access_to_account(act, account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(amount)
     if amount_paise <= 0:
         raise ValueError("Transaction amount must be a positive integer in paise")
@@ -70,7 +93,8 @@ def add_transaction(
         if cached is not None:
             return cached
 
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        locked = lock_accounts(conn, [account_id])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {account_id}")
 
@@ -149,7 +173,7 @@ def add_transaction(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="add_transaction",
             entity="transaction",
             entity_id=tx_id,
@@ -170,11 +194,14 @@ def reverse_transaction(
     tx_id: str,
     reason: str = "Reversal",
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> Dict[str, Any]:
     """
     Posts an offsetting reversal ledger row without editing or deleting the original row.
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    audit_actor = actor_audit_str(actor, act)
     with transaction() as conn:
         cached = get_idempotent_result(conn, idempotency_key, "personal.reverse_transaction")
         if cached is not None:
@@ -183,6 +210,7 @@ def reverse_transaction(
         orig = conn.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
         if not orig:
             raise ValueError(f"Transaction not found: {tx_id}")
+        require_access_to_account(act, orig["account_id"])
         if orig["status"] != "completed":
             raise ValueError(f"Only completed transactions can be reversed (status={orig['status']!r})")
 
@@ -193,7 +221,8 @@ def reverse_transaction(
             raise ValueError(f"Transaction {tx_id} has already been reversed by {existing_rev['id']}")
 
         reversal_amount = -int(orig["amount"])
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (orig["account_id"],)).fetchone()
+        locked = lock_accounts(conn, [orig["account_id"]])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {orig['account_id']}")
 
@@ -239,7 +268,7 @@ def reverse_transaction(
         }
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="reverse_transaction",
             entity="transaction",
             entity_id=rev_id,
@@ -249,11 +278,17 @@ def reverse_transaction(
         return result
 
 
-def get_budgets(account_id: str = "ACC-PERS-01", month_year: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_budgets(
+    account_id: str = "ACC-PERS-01",
+    month_year: Optional[str] = None,
+    actor: Optional[Actor] = None,
+) -> List[Dict[str, Any]]:
     """
     Fetch budgets for any account with spent_amount computed dynamically from
     completed ledger transactions (never relying on a stored counter).
     """
+    act = resolve_service_actor(actor)
+    require_access_to_account(act, account_id)
     if not month_year:
         month_year = datetime.now().strftime("%Y-%m")
     rows = execute_query(
@@ -281,8 +316,12 @@ def set_budget(
     allocated_amount: int,
     month_year: Optional[str] = None,
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> str:
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    require_access_to_account(act, account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(allocated_amount)
     if amount_paise <= 0:
         raise ValueError("Budget allocated_amount must be positive paise")
@@ -316,7 +355,7 @@ def set_budget(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="set_budget",
             entity="budget",
             entity_id=actual_id,
@@ -326,7 +365,12 @@ def set_budget(
         return actual_id
 
 
-def get_savings_goals(account_id: str = "ACC-PERS-01") -> List[Dict[str, Any]]:
+def get_savings_goals(
+    account_id: str = "ACC-PERS-01",
+    actor: Optional[Actor] = None,
+) -> List[Dict[str, Any]]:
+    act = resolve_service_actor(actor)
+    require_access_to_account(act, account_id)
     return execute_query(
         "SELECT * FROM savings_goals WHERE account_id = ? ORDER BY target_date ASC",
         (account_id,),
@@ -340,8 +384,12 @@ def add_savings_goal(
     target_date: str,
     category: str = "General",
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> str:
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    require_access_to_account(act, account_id)
+    audit_actor = actor_audit_str(actor, act)
     target_paise = int(target_amount)
     if target_paise <= 0:
         raise ValueError("Target amount must be positive paise")
@@ -363,7 +411,7 @@ def add_savings_goal(
         )
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="add_savings_goal",
             entity="savings_goal",
             entity_id=goal_id,
@@ -378,9 +426,13 @@ def contribute_to_goal(
     amount: int,
     account_id: str,
     idempotency_key: Optional[str] = None,
-    actor: str = "user",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> str:
     """Atomically transfers integer paise from account balance into savings goal."""
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    require_access_to_account(act, account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(amount)
     if amount_paise <= 0:
         raise ValueError("Contribution amount must be positive paise")
@@ -390,7 +442,8 @@ def contribute_to_goal(
         if cached is not None:
             return cached
 
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        locked = lock_accounts(conn, [account_id])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {account_id}")
         if acc["balance"] < amount_paise:
@@ -440,7 +493,7 @@ def contribute_to_goal(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="contribute_to_goal",
             entity="savings_goal",
             entity_id=goal_id,
@@ -450,9 +503,12 @@ def contribute_to_goal(
         return tx_id
 
 
-def get_personal_analytics(account_id: str = "ACC-PERS-01") -> Dict[str, Any]:
+def get_personal_analytics(
+    account_id: str = "ACC-PERS-01",
+    actor: Optional[Actor] = None,
+) -> Dict[str, Any]:
     """Computes total income, expenses, category breakdown, and net savings in paise."""
-    txs = get_transactions(account_id, limit=500)
+    txs = get_transactions(account_id, limit=500, actor=actor)
 
     total_income = sum(
         int(t["amount"])

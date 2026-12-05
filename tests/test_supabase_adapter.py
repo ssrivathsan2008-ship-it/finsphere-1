@@ -28,8 +28,10 @@ def test_sql_translation_for_postgres():
 
 def test_supabase_migration_sql_rls_and_security_rules():
     sql_path = Path(db.MIGRATION_SQL_PATH)
+    stage1_path = Path(db.STAGE1_MIGRATION_SQL_PATH)
     assert sql_path.exists()
-    sql = sql_path.read_text(encoding="utf-8")
+    assert stage1_path.exists()
+    sql = sql_path.read_text(encoding="utf-8") + "\n" + stage1_path.read_text(encoding="utf-8")
 
     expected_tables = [
         "accounts",
@@ -46,14 +48,24 @@ def test_supabase_migration_sql_rls_and_security_rules():
         "idempotency_keys",
         "learned_rules",
         "payments",
+        "upi_payments",
+        "csv_import_batches",
+        "app_users",
+        "family_links",
+        "payment_attempts",
+        "feed_events",
+        "notifications",
     ]
     for tbl in expected_tables:
         assert f"CREATE TABLE IF NOT EXISTS public.{tbl}" in sql
         assert f"ALTER TABLE public.{tbl} ENABLE ROW LEVEL SECURITY;" in sql
 
     assert "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;" in sql
+    assert "CREATE OR REPLACE VIEW public.ledger_check" in sql
+    assert "security_invoker = true" in sql
     assert "SET search_path = ''" in sql
     assert "finsphere_audit_log_immutable" in sql
+    assert "finsphere_transactions_immutable" in sql
     assert "balance BIGINT NOT NULL" in sql
     assert "amount BIGINT NOT NULL" in sql
 

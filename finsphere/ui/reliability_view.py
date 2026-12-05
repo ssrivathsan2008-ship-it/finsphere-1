@@ -5,9 +5,15 @@ exponential-backoff retry log, and live Ledger Verified badge from reconcile().
 """
 
 import html
+import pandas as pd
 import streamlit as st
 
 from finsphere.exceptions import InsufficientFunds, InvalidStateTransition
+from finsphere.modules.auth import get_accessible_account_ids, get_active_actor
+from finsphere.modules.feed_ingestion import (
+    get_feed_events,
+    simulate_and_ingest_upi_scenario,
+)
 from finsphere.modules.reliability import (
     get_payments,
     get_retry_audit_logs,
@@ -16,7 +22,7 @@ from finsphere.modules.reliability import (
     simulate_failure,
     transition_payment,
 )
-from finsphere.money import fmt_inr
+from finsphere.money import fmt_inr, to_paise
 from finsphere.ui.components import (
     empty_state,
     page_header,
@@ -91,27 +97,84 @@ def _render_reliability_body() -> None:
         stat_card("Completed Payments", str(completed_count), f"{len(payments)} tracked state records", "accent")
 
     section_header("Failure Simulator & Recovery", "Inject controlled failures and verify ledger consistency")
+    actor = get_active_actor()
+    allowed_ids = list(get_accessible_account_ids(actor)) if actor else ["ACC-BIZ-01"]
+    target_acc = allowed_ids[0] if allowed_ids else "ACC-BIZ-01"
+
     b1, b2, b3, b4 = st.columns(4)
     with b1:
         if st.button("Simulate Timeout", use_container_width=True, key="rel_sim_timeout"):
-            res = simulate_failure("timeout")
+            res = simulate_failure("timeout", account_id=target_acc, actor=actor)
             st.toast(f"Timeout simulated ({res['payment_id']}); balance unchanged")
             st.rerun()
     with b2:
         if st.button("Simulate Crash Mid-Write", use_container_width=True, key="rel_sim_crash"):
-            res = simulate_failure("crash_mid_write")
+            res = simulate_failure("crash_mid_write", account_id=target_acc, actor=actor)
             st.toast(f"Mid-write crash rolled back ({res['payment_id']})")
             st.rerun()
     with b3:
         if st.button("Simulate Duplicate Webhook", use_container_width=True, key="rel_sim_wh"):
-            res = simulate_failure("duplicate_webhook")
+            res = simulate_failure("duplicate_webhook", account_id=target_acc, actor=actor)
             st.toast(f"Duplicate webhook deduplicated ({res['tx_id']})")
             st.rerun()
     with b4:
         if st.button("Retry Failed Payments", type="primary", use_container_width=True, key="rel_retry_all"):
-            summary = retry_failed(force_ready=True)
+            summary = retry_failed(force_ready=True, actor=actor)
             st.toast(f"Retried {len(summary['retried'])} · Succeeded {len(summary['succeeded'])}")
             st.rerun()
+
+    section_header(
+        "Simulate Incoming UPI Payments (SIMULATED)",
+        "SIMULATED HMAC-signed webhook events via SimulatedUPIProvider (no live bank/PSP connection)",
+    )
+    st.info(
+        "SIMULATED PROVIDER: These controls use SimulatedUPIProvider to emit locally generated, "
+        "HMAC-SHA256 signed events into `feed_events`. There is no live bank or UPI PSP connection — "
+        "a real provider webhook requires a separate HTTP service because Streamlit cannot receive webhooks."
+    )
+    with st.container(border=True):
+        s_c1, s_c2 = st.columns([1, 2])
+        with s_c1:
+            sim_acc = st.selectbox("Target Account", allowed_ids, key="rel_feed_acc")
+            sim_amt = st.number_input("Incoming Amount (INR)", min_value=10.0, max_value=500000.0, value=1500.0, step=100.0, key="rel_feed_amt")
+        with s_c2:
+            st.markdown("**Emit Signed Webhook Scenario (SIMULATED)**")
+            f1, f2 = st.columns(2)
+            with f1:
+                if st.button("SIMULATED: Success Event", use_container_width=True, key="rel_feed_succ"):
+                    evts = simulate_and_ingest_upi_scenario("success", sim_acc, to_paise(sim_amt), actor=actor)
+                    st.toast(f"SIMULATED success: {len(evts)} signed events processed")
+                    st.rerun()
+                if st.button("SIMULATED: Duplicate Delivery (2x)", use_container_width=True, key="rel_feed_dup"):
+                    evts = simulate_and_ingest_upi_scenario("duplicate_delivery", sim_acc, to_paise(sim_amt), actor=actor)
+                    st.toast(f"SIMULATED duplicate: {evts[-1]['status']}")
+                    st.rerun()
+            with f2:
+                if st.button("SIMULATED: Failure -> Retry Queue", use_container_width=True, key="rel_feed_fail"):
+                    evts = simulate_and_ingest_upi_scenario("failure", sim_acc, -to_paise(sim_amt), actor=actor)
+                    st.toast(f"SIMULATED failure queued for retry ({evts[-1]['linked_payment_id']})")
+                    st.rerun()
+                if st.button("SIMULATED: Out-of-Order Delivery", use_container_width=True, key="rel_feed_ooo"):
+                    evts = simulate_and_ingest_upi_scenario("out_of_order", sim_acc, to_paise(sim_amt), actor=actor)
+                    st.toast(f"SIMULATED out-of-order: {evts[-1]['status']}")
+                    st.rerun()
+
+        feed_rows = get_feed_events(account_id=sim_acc, limit=12, actor=actor)
+        if feed_rows:
+            fe_df = pd.DataFrame(
+                [
+                    {
+                        "Provider": r["provider"],
+                        "Event ID": r["event_id"],
+                        "Event Type": r["event_type"],
+                        "Ingestion Status": r["status"],
+                        "Payment ID": r.get("linked_payment_id") or "-",
+                        "Received At": str(r["created_at"])[:19],
+                    }
+                    for r in feed_rows
+                ]
+            )
+            st.dataframe(fe_df, use_container_width=True, hide_index=True)
 
     section_header("Payment State Timeline", "State machine transitions & recovery actions")
     if not payments:

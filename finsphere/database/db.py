@@ -8,15 +8,25 @@ All monetary columns are stored as integer paise (1 INR = 100 paise).
 """
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal
 import json
 import os
 import re
 import sqlite3
 import tomllib
-from typing import Any, Dict, Generator, List, Optional, Sequence
+from typing import Any, Dict, Generator, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 import uuid
+
+from finsphere.exceptions import DatabaseConnectionError
+
+try:
+    import psycopg
+    _PG_DB_ERR: Tuple[type, ...] = (sqlite3.DatabaseError, psycopg.DatabaseError)
+except ImportError:
+    psycopg = None  # type: ignore[assignment]
+    _PG_DB_ERR = (sqlite3.DatabaseError,)
 
 DB_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 DB_PATH = os.path.join(DB_DIR, "finsphere.db")
@@ -26,18 +36,25 @@ MIGRATION_SQL_PATH = os.path.join(
     "migrations",
     "20261204000001_init_finsphere.sql",
 )
+STAGE1_MIGRATION_SQL_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+    "supabase",
+    "migrations",
+    "20261205000001_stage1_schema_and_immutability.sql",
+)
 SECRETS_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
     ".streamlit",
     "secrets.toml",
 )
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 _OVERRIDE_DB_PATH: Optional[str] = None
+_PG_TEST_SCHEMA: Optional[str] = None
 _PG_POOL: Any = None
 _PG_POOL_DSN: Optional[str] = None
 
-DatabaseError = sqlite3.DatabaseError
+DatabaseError = _PG_DB_ERR
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -75,6 +92,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     payment_id TEXT DEFAULT NULL,
     idempotency_key TEXT UNIQUE DEFAULT NULL,
     reversal_of TEXT DEFAULT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    external_id TEXT DEFAULT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
@@ -227,6 +246,98 @@ CREATE TABLE IF NOT EXISTS payments (
     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS upi_payments (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    reference_id TEXT NOT NULL UNIQUE,
+    recipient_name TEXT NOT NULL,
+    recipient_upi_id TEXT NOT NULL,
+    amount INTEGER NOT NULL, -- Paise (> 0)
+    currency TEXT NOT NULL DEFAULT 'INR',
+    description TEXT NOT NULL,
+    preferred_app TEXT DEFAULT 'Default UPI Intent (Any App)',
+    upi_uri TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    psp_provider TEXT DEFAULT 'Unverified Intent (No PSP)',
+    idempotency_key TEXT UNIQUE DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS csv_import_batches (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    file_hash TEXT NOT NULL,
+    total_rows INTEGER NOT NULL DEFAULT 0,
+    imported_count INTEGER NOT NULL DEFAULT 0,
+    duplicate_count INTEGER NOT NULL DEFAULT 0,
+    invalid_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+    UNIQUE(account_id, file_hash)
+);
+
+CREATE TABLE IF NOT EXISTS app_users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('individual', 'parent', 'teen', 'business_owner')),
+    password_hash TEXT NOT NULL,
+    primary_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+    failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS family_links (
+    id TEXT PRIMARY KEY,
+    parent_user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    teen_user_id TEXT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    parent_account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    teen_account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    UNIQUE(parent_user_id, teen_user_id)
+);
+
+CREATE TABLE IF NOT EXISTS payment_attempts (
+    id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL REFERENCES payments(id) ON DELETE CASCADE,
+    attempt_number INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    error_message TEXT DEFAULT '',
+    attempted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feed_events (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+    payload_json TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'received',
+    linked_payment_id TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(provider, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    user_id TEXT REFERENCES app_users(id) ON DELETE CASCADE,
+    category TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    dedupe_key TEXT DEFAULT NULL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
 -- Enforce append-only semantics on audit_log
 CREATE TRIGGER IF NOT EXISTS trg_audit_no_update
 BEFORE UPDATE ON audit_log
@@ -240,6 +351,30 @@ BEGIN
     SELECT RAISE(ABORT, 'audit_log is append-only');
 END;
 
+-- Enforce append-only ledger semantics on transactions
+CREATE TRIGGER IF NOT EXISTS trg_tx_no_delete
+BEFORE DELETE ON transactions
+BEGIN
+    SELECT RAISE(ABORT, 'transactions ledger is append-only; use a reversal row');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tx_immutable_amount_account
+BEFORE UPDATE ON transactions
+WHEN NEW.amount != OLD.amount OR NEW.account_id != OLD.account_id
+BEGIN
+    SELECT RAISE(ABORT, 'transactions amount and account_id are immutable; post a reversal row');
+END;
+
+CREATE VIEW IF NOT EXISTS ledger_check AS
+SELECT
+    a.id AS account_id,
+    a.balance AS balance,
+    COALESCE(SUM(CASE WHEN t.status = 'completed' THEN t.amount ELSE 0 END), 0) AS ledger_sum,
+    a.balance - COALESCE(SUM(CASE WHEN t.status = 'completed' THEN t.amount ELSE 0 END), 0) AS drift
+FROM accounts a
+LEFT JOIN transactions t ON t.account_id = a.id
+GROUP BY a.id, a.balance;
+
 -- Performance indices
 CREATE INDEX IF NOT EXISTS idx_trans_account_date ON transactions(account_id, date);
 CREATE INDEX IF NOT EXISTS idx_trans_category ON transactions(category);
@@ -251,31 +386,76 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_dedupe ON ai_alerts(account_id, ale
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_upi_payments_account_status ON upi_payments(account_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trans_account_external ON transactions(account_id, external_id) WHERE external_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications(account_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
 """
 
 
 def set_db_path(path: Optional[str]) -> None:
-    """Override the SQLite database path (primarily for isolated tests)."""
+    """Override the SQLite database path (primarily for offline isolated tests)."""
     global _OVERRIDE_DB_PATH
     _OVERRIDE_DB_PATH = path
 
 
+def set_pg_test_schema(schema_name: Optional[str]) -> None:
+    """Set a throwaway PostgreSQL schema name for isolated pytest runs."""
+    global _PG_TEST_SCHEMA
+    if schema_name is not None and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}", schema_name):
+        raise ValueError(f"Invalid Postgres schema name: {schema_name!r}")
+    _PG_TEST_SCHEMA = schema_name
+
+
+def get_pg_test_schema() -> Optional[str]:
+    schema = _PG_TEST_SCHEMA or os.environ.get("FINSPHERE_PG_TEST_SCHEMA")
+    if schema and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}", schema):
+        return schema
+    return None
+
+
+def _normalize_value(value: Any) -> Any:
+    """Central conversion of datetime/date to ISO strings and Decimal to int/float."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value():
+            return int(value)
+        return float(value)
+    return value
+
+
+def _normalize_row(row: Any) -> Optional[Dict[str, Any]]:
+    if row is None:
+        return None
+    return {k: _normalize_value(v) for k, v in dict(row).items()}
+
+
 def _read_secrets_database_url() -> Optional[str]:
+    """Read st.secrets['database']['url'] (Session Pooler URI) without leaking credentials."""
+    try:
+        import streamlit as st
+        db_sec = st.secrets.get("database")
+        if db_sec and isinstance(db_sec.get("url"), str) and db_sec.get("url").strip():
+            return db_sec.get("url").strip()
+    except Exception:
+        pass
+
     if not os.path.exists(SECRETS_PATH):
         return None
     try:
         with open(SECRETS_PATH, "rb") as fh:
             data = tomllib.load(fh)
-        for key in ("SUPABASE_DB_URL", "DATABASE_URL"):
-            val = data.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        pg_section = data.get("postgres") or data.get("supabase")
+        pg_section = data.get("database")
         if isinstance(pg_section, dict):
-            for key in ("db_url", "database_url", "url"):
-                val = pg_section.get(key)
-                if isinstance(val, str) and val.strip() and val.strip().startswith("postgres"):
-                    return val.strip()
+            val = pg_section.get("url")
+            if isinstance(val, str) and val.strip() and val.strip().startswith("postgres"):
+                return val.strip()
+        for key in ("DATABASE_URL", "SUPABASE_DB_URL"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip() and val.strip().startswith("postgres"):
+                return val.strip()
     except Exception:
         return None
     return None
@@ -283,11 +463,12 @@ def _read_secrets_database_url() -> Optional[str]:
 
 def get_database_url() -> Optional[str]:
     """
-    Resolve Supabase Postgres DSN if configured and not overridden by a SQLite test path.
+    Resolve Postgres URI: DATABASE_URL env var first, else st.secrets['database']['url'].
+    Returns None when isolated SQLite test override is active.
     """
     if _OVERRIDE_DB_PATH or os.environ.get("FINSPHERE_DB_PATH"):
         return None
-    dsn = (os.environ.get("SUPABASE_DB_URL") or os.environ.get("DATABASE_URL") or "").strip()
+    dsn = (os.environ.get("DATABASE_URL") or "").strip()
     if not dsn:
         dsn = _read_secrets_database_url() or ""
     if not dsn or "[YOUR-" in dsn or "[DB-PASSWORD]" in dsn:
@@ -377,14 +558,20 @@ class _PgCompatCursor:
         return int(self._cur.rowcount)
 
     def fetchone(self) -> Optional[Dict[str, Any]]:
-        return self._cur.fetchone()
+        return _normalize_row(self._cur.fetchone())
 
     def fetchall(self) -> List[Dict[str, Any]]:
-        return list(self._cur.fetchall())
+        return [_normalize_row(r) for r in self._cur.fetchall()]
+
+    def __iter__(self) -> Generator[Dict[str, Any], None, None]:
+        for r in self._cur:
+            norm = _normalize_row(r)
+            if norm is not None:
+                yield norm
 
 
 class _PgCompatConnection:
-    """Thin adapter exposing sqlite3-like execute/executemany/cursor on a psycopg connection."""
+    """Thin adapter exposing execute/executemany/cursor on a single pooled psycopg connection."""
 
     def __init__(self, raw_conn: Any):
         self._conn = raw_conn
@@ -401,6 +588,13 @@ class _PgCompatConnection:
         pg_sql = translate_sql_to_postgres(query)
         with self._conn.cursor() as cur:
             cur.executemany(pg_sql, [tuple(p) for p in params_seq])
+
+
+def _apply_pg_search_path(raw_conn: Any, local: bool = True) -> None:
+    schema = get_pg_test_schema()
+    if schema:
+        scope = "LOCAL " if local else ""
+        raw_conn.execute(f'SET {scope}search_path TO "{schema}", public;')
 
 
 def _get_pg_pool(dsn: str) -> Any:
@@ -423,20 +617,71 @@ def _get_pg_pool(dsn: str) -> Any:
         except Exception:
             pass
 
-    _PG_POOL = ConnectionPool(
-        conninfo=dsn,
-        min_size=1,
-        max_size=8,
-        timeout=8.0,
-        kwargs={
-            "row_factory": dict_row,
-            "prepare_threshold": None,  # Required for PgBouncer transaction-mode pooling
-            "autocommit": True,
-            "connect_timeout": 5,
-        },
-    )
-    _PG_POOL_DSN = dsn
-    return _PG_POOL
+    try:
+        _PG_POOL = ConnectionPool(
+            conninfo=dsn,
+            min_size=1,
+            max_size=8,
+            timeout=5.0,
+            kwargs={
+                "row_factory": dict_row,
+                "prepare_threshold": None,  # Required for PgBouncer transaction/session pooling
+                "autocommit": True,
+                "connect_timeout": 5,
+            },
+        )
+        _PG_POOL_DSN = dsn
+        return _PG_POOL
+    except Exception as exc:
+        raise DatabaseConnectionError(
+            "Unable to initialize Postgres connection pool. Verify DATABASE_URL / st.secrets['database']['url'] and network access to port 5432."
+        ) from exc
+
+
+def verify_database_connection() -> Dict[str, Any]:
+    """Verify database connectivity without exposing credentials."""
+    dsn = get_database_url()
+    if not dsn:
+        if _OVERRIDE_DB_PATH or os.environ.get("FINSPHERE_DB_PATH"):
+            return {"ok": True, "backend": "sqlite", "target": get_db_path()}
+        raise DatabaseConnectionError(
+            "Postgres URI missing: set DATABASE_URL in environment or st.secrets['database']['url'] (Supabase Session Pooler port 5432)."
+        )
+    try:
+        pool = _get_pg_pool(dsn)
+        with pool.connection() as raw_conn:
+            _apply_pg_search_path(raw_conn, local=False)
+            raw_conn.execute("SELECT 1;")
+        parsed = urlparse(dsn)
+        return {"ok": True, "backend": "supabase_postgres", "target": parsed.hostname or "supabase"}
+    except DatabaseConnectionError:
+        raise
+    except Exception as exc:
+        raise DatabaseConnectionError(
+            f"Unable to reach Postgres database ({type(exc).__name__}). Verify network access to Supabase port 5432."
+        ) from exc
+
+
+def lock_accounts(conn: Any, account_ids: Sequence[str]) -> List[Dict[str, Any]]:
+    """
+    Lock account rows in deterministic ascending ID order to prevent deadlocks.
+    Uses SELECT ... FOR UPDATE on Postgres and ordered read on SQLite BEGIN IMMEDIATE.
+    """
+    unique_ids = sorted({str(aid) for aid in account_ids if aid})
+    if not unique_ids:
+        return []
+    placeholders = ", ".join(["?"] * len(unique_ids))
+    if isinstance(conn, _PgCompatConnection):
+        rows = conn.execute(
+            f"SELECT * FROM accounts WHERE id IN ({placeholders}) ORDER BY id ASC FOR UPDATE",
+            tuple(unique_ids),
+        ).fetchall()
+        return rows
+    rows = conn.execute(
+        f"SELECT * FROM accounts WHERE id IN ({placeholders}) ORDER BY id ASC",
+        tuple(unique_ids),
+    ).fetchall()
+    return [_normalize_row(r) for r in rows if r is not None]
 
 
 @contextmanager
@@ -444,19 +689,35 @@ def transaction() -> Generator[Any, None, None]:
     """
     Atomic write transaction context manager:
     - On SQLite: single connection, BEGIN IMMEDIATE, COMMIT/ROLLBACK.
-    - On Supabase Postgres: pooled connection, BEGIN ISOLATION LEVEL SERIALIZABLE, COMMIT/ROLLBACK.
+    - On Supabase Postgres: one pooled connection, BEGIN ISOLATION LEVEL SERIALIZABLE, COMMIT/ROLLBACK.
     """
     dsn = get_database_url()
     if dsn:
         pool = _get_pg_pool(dsn)
-        with pool.connection() as raw_conn:
+        try:
+            ctx_mgr = pool.connection()
+            raw_conn = ctx_mgr.__enter__()
+        except DatabaseConnectionError:
+            raise
+        except Exception as exc:
+            raise DatabaseConnectionError(
+                f"Database connection unavailable ({type(exc).__name__}). Check port 5432 reachability."
+            ) from exc
+
+        try:
             raw_conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE;")
+            _apply_pg_search_path(raw_conn, local=True)
             try:
                 yield _PgCompatConnection(raw_conn)
                 raw_conn.execute("COMMIT;")
             except Exception:
-                raw_conn.execute("ROLLBACK;")
+                try:
+                    raw_conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
                 raise
+        finally:
+            ctx_mgr.__exit__(None, None, None)
         return
 
     conn = sqlite3.connect(get_db_path(), isolation_level=None, timeout=30.0)
@@ -539,7 +800,7 @@ def save_idempotent_result(
 
 
 def _needs_schema_recreate(path: str) -> bool:
-    """Detect legacy SQLite schema (user_version < SCHEMA_VERSION) on existing DB files."""
+    """Detect legacy pre-paise SQLite schema (user_version < 5) on existing DB files."""
     if not os.path.exists(path) or os.path.getsize(path) == 0:
         return False
     conn = sqlite3.connect(path)
@@ -548,52 +809,90 @@ def _needs_schema_recreate(path: str) -> bool:
         has_accounts = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'"
         ).fetchone()
-        return bool(has_accounts and version < SCHEMA_VERSION)
+        return bool(has_accounts and version < 5)
     finally:
         conn.close()
+
+
+def _migrate_sqlite_incremental(conn: sqlite3.Connection) -> None:
+    """Safely add new columns/tables (v5 -> v6) without wiping existing user data."""
+    tx_cols = {row[1] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+    if "source" not in tx_cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';")
+    if "external_id" not in tx_cols:
+        conn.execute("ALTER TABLE transactions ADD COLUMN external_id TEXT DEFAULT NULL;")
+    conn.executescript(SCHEMA_SQL)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
 
 def _init_postgres(force_recreate: bool = False) -> None:
     dsn = get_database_url()
     if not dsn:
         return
-    pool = _get_pg_pool(dsn)
-    with pool.connection() as raw_conn:
-        exists_row = raw_conn.execute("SELECT to_regclass('public.accounts') AS tbl;").fetchone()
-        if not exists_row or exists_row["tbl"] is None:
-            with open(MIGRATION_SQL_PATH, "r", encoding="utf-8") as fh:
-                migration_sql = fh.read()
-            raw_conn.execute("BEGIN;")
-            try:
-                raw_conn.execute(migration_sql)
-                raw_conn.execute("COMMIT;")
-            except Exception:
-                raw_conn.execute("ROLLBACK;")
-                raise
-        elif force_recreate:
-            raw_conn.execute("BEGIN;")
-            try:
-                raw_conn.execute("ALTER TABLE public.audit_log DISABLE TRIGGER ALL;")
-                raw_conn.execute(
-                    """TRUNCATE TABLE
-                       public.payments, public.learned_rules, public.idempotency_keys,
-                       public.audit_log, public.ai_alerts, public.business_inventory,
-                       public.business_invoices, public.profiles, public.category_limits,
-                       public.family_approvals, public.savings_goals, public.budgets,
-                       public.transactions, public.accounts
-                       CASCADE;"""
-                )
-                raw_conn.execute("ALTER TABLE public.audit_log ENABLE TRIGGER ALL;")
-                raw_conn.execute("COMMIT;")
-            except Exception:
-                raw_conn.execute("ROLLBACK;")
-                raise
+    schema = get_pg_test_schema() or "public"
+    try:
+        pool = _get_pg_pool(dsn)
+        with pool.connection() as raw_conn:
+            _apply_pg_search_path(raw_conn, local=False)
+            exists_row = raw_conn.execute(
+                "SELECT to_regclass(%s) AS tbl;", (f"{schema}.accounts",)
+            ).fetchone()
+            if not exists_row or exists_row["tbl"] is None:
+                with open(MIGRATION_SQL_PATH, "r", encoding="utf-8") as fh:
+                    init_sql = fh.read()
+                with open(STAGE1_MIGRATION_SQL_PATH, "r", encoding="utf-8") as fh:
+                    stage1_sql = fh.read()
+                if schema != "public":
+                    init_sql = init_sql.replace("public.", f'"{schema}".')
+                    stage1_sql = stage1_sql.replace("public.", f'"{schema}".')
+                raw_conn.execute("BEGIN;")
+                try:
+                    raw_conn.execute(init_sql)
+                    raw_conn.execute(stage1_sql)
+                    raw_conn.execute("COMMIT;")
+                except Exception:
+                    raw_conn.execute("ROLLBACK;")
+                    raise
+            elif force_recreate:
+                # TRUNCATE does not fire FOR EACH ROW DELETE triggers
+                raw_conn.execute("BEGIN;")
+                try:
+                    raw_conn.execute(
+                        f"""TRUNCATE TABLE
+                           "{schema}".notifications, "{schema}".feed_events,
+                           "{schema}".payment_attempts, "{schema}".family_links,
+                           "{schema}".app_users, "{schema}".csv_import_batches,
+                           "{schema}".upi_payments, "{schema}".payments,
+                           "{schema}".learned_rules, "{schema}".idempotency_keys,
+                           "{schema}".audit_log, "{schema}".ai_alerts,
+                           "{schema}".business_inventory, "{schema}".business_invoices,
+                           "{schema}".profiles, "{schema}".category_limits,
+                           "{schema}".family_approvals, "{schema}".savings_goals,
+                           "{schema}".budgets, "{schema}".transactions,
+                           "{schema}".accounts
+                           RESTART IDENTITY CASCADE;"""
+                    )
+                    raw_conn.execute("COMMIT;")
+                except Exception:
+                    raw_conn.execute("ROLLBACK;")
+                    raise
+    except DatabaseConnectionError:
+        raise
+    except Exception as exc:
+        raise DatabaseConnectionError(
+            f"Unable to initialize Postgres schema ({type(exc).__name__}). Check port 5432 connectivity."
+        ) from exc
 
     with transaction() as conn:
         row = conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()
         if int(row["cnt"]) == 0:
             from finsphere.database.seed_data import populate_seed_data
             populate_seed_data(conn)
+
+
+def reset_demo_data() -> None:
+    """Reset database tables cleanly via TRUNCATE ... RESTART IDENTITY CASCADE (or SQLite recreate) and re-seed."""
+    init_db(force_recreate=True)
 
 
 def init_db(force_recreate: bool = False, db_path: Optional[str] = None) -> None:
@@ -618,8 +917,14 @@ def init_db(force_recreate: bool = False, db_path: Optional[str] = None) -> None
     conn = sqlite3.connect(active_path, isolation_level=None, timeout=30.0)
     conn.row_factory = sqlite3.Row
     try:
-        conn.executescript(SCHEMA_SQL)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        has_tx = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transactions'"
+        ).fetchone()
+        if has_tx:
+            _migrate_sqlite_incremental(conn)
+        else:
+            conn.executescript(SCHEMA_SQL)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
     finally:
         conn.close()
 
@@ -631,14 +936,24 @@ def init_db(force_recreate: bool = False, db_path: Optional[str] = None) -> None
 
 
 def execute_query(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    """Execute a read-only query and return list of dictionaries."""
+    """Execute a read-only query and return list of normalized dictionaries."""
     dsn = get_database_url()
     if dsn:
         pool = _get_pg_pool(dsn)
         pg_sql = translate_sql_to_postgres(query)
-        with pool.connection() as raw_conn:
-            rows = raw_conn.execute(pg_sql, params or None).fetchall()
-            return [dict(row) for row in rows]
+        try:
+            with pool.connection() as raw_conn:
+                _apply_pg_search_path(raw_conn, local=False)
+                rows = raw_conn.execute(pg_sql, params or None).fetchall()
+                return [_normalize_row(row) for row in rows if row is not None]
+        except DatabaseConnectionError:
+            raise
+        except Exception as exc:
+            if psycopg and isinstance(exc, psycopg.OperationalError):
+                raise DatabaseConnectionError(
+                    f"Database read failed ({type(exc).__name__}). Verify Postgres port 5432 connectivity."
+                ) from exc
+            raise
 
     conn = sqlite3.connect(get_db_path(), timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -646,7 +961,7 @@ def execute_query(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
     conn.execute("PRAGMA busy_timeout=30000;")
     try:
         rows = conn.execute(query, params).fetchall()
-        return [dict(row) for row in rows]
+        return [_normalize_row(row) for row in rows if row is not None]
     finally:
         conn.close()
 

@@ -9,12 +9,13 @@ import html
 import streamlit as st
 
 from finsphere.database.db import execute_query
-from finsphere.exceptions import InsufficientFunds, InvalidApprovalState
-from finsphere.modules.auth import get_active_auth
+from finsphere.exceptions import InsufficientFunds, InvalidApprovalState, PermissionDenied
+from finsphere.modules.auth import get_active_actor, set_active_actor
 from finsphere.modules.family import (
     disburse_allowance,
     disburse_monthly_allowance,
     get_family_accounts,
+    get_linked_teens,
     get_pending_approvals,
     get_teen_limit_usage,
     request_teen_transaction,
@@ -53,6 +54,8 @@ def _expiry_countdown(expires_at: str) -> str:
 
 @st.dialog("Confirm Parent Decision")
 def _review_approval_dialog(approval: dict, action: str, note: str) -> None:
+    actor = st.session_state.get("actor")
+    set_active_actor(actor)
     verb = "Approve" if action == "approved" else "Reject"
     st.markdown(f"### {verb} Teen Purchase")
     st.markdown(
@@ -63,12 +66,26 @@ def _review_approval_dialog(approval: dict, action: str, note: str) -> None:
     if note.strip():
         st.caption(f"Parent note: {note.strip()}")
 
+    parent_pin = st.text_input(
+        "Parent 4-Digit Approval PIN",
+        type="password",
+        max_chars=4,
+        placeholder="Enter 4-digit PIN (demo: 1234)",
+        key=f"dlg_pin_{approval['id']}_{action}",
+    )
+
     if st.button(f"Confirm {verb}", type="primary", use_container_width=True):
         try:
-            review_approval(approval["id"], action, note.strip())
+            review_approval(
+                approval["id"],
+                action,
+                note.strip(),
+                actor=actor,
+                pin=parent_pin,
+            )
             st.toast(f"Request {action}: {fmt_inr(int(approval['amount']))}")
             st.rerun()
-        except (InsufficientFunds, InvalidApprovalState, PermissionError) as exc:
+        except (InsufficientFunds, InvalidApprovalState, PermissionError, ValueError) as exc:
             st.error(str(exc))
 
 
@@ -78,45 +95,73 @@ def render_family_view() -> None:
         "Allowance scheduling, four-tier teen spending limits, and PIN-protected approval workflows.",
     )
 
-    accounts = get_family_accounts()
-    parent = accounts["parent"]
-    teen = accounts["teen"]
-    if not parent or not teen:
-        empty_state("Family accounts missing", "Reset demo data from the sidebar.")
+    actor = get_active_actor()
+    try:
+        accounts = get_family_accounts(actor=actor)
+        teens = get_linked_teens(actor=actor)
+    except PermissionDenied as exc:
+        st.error(str(exc))
         return
 
-    usage = get_teen_limit_usage(teen["id"])
-    auth_ctx = get_active_auth()
-    is_unlocked_parent = bool(auth_ctx and auth_ctx.role == "parent" and auth_ctx.unlocked)
+    parent = accounts["parent"]
+    if not parent or not teens:
+        empty_state("Family accounts missing", "No linked teen or parent account found for your profile.")
+        return
 
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        stat_card("Parent Balance", fmt_inr(parent["balance"]), parent["name"], "accent")
-    with c2:
-        stat_card(
-            "Teen Balance",
-            fmt_inr(teen["balance"]),
-            f"Allowance {fmt_inr(teen['monthly_allowance'], decimals=0)}/mo",
-            "positive" if teen["balance"] >= to_paise(1000) else "warning",
-        )
-    with c3:
-        m_cap = usage["monthly_limit"] or to_paise(10000)
-        stat_card(
-            "Teen Month-to-Date",
-            fmt_inr(usage["monthly_spent"]),
-            f"of {fmt_inr(m_cap, decimals=0)} monthly cap",
-            "warning" if usage["monthly_spent"] >= m_cap * 0.8 else "neutral",
-        )
+    if len(teens) > 1:
+        teen_labels = {f"{t['name']} ({t['id']})": t for t in teens}
+        chosen_teen_lbl = st.selectbox("Linked Teen Account", list(teen_labels.keys()))
+        teen = teen_labels[chosen_teen_lbl]
+    else:
+        teen = teens[0]
 
-    if is_unlocked_parent:
+    usage = get_teen_limit_usage(teen["id"], actor=actor)
+    is_parent = bool(actor and actor.role == "parent")
+
+    if is_parent:
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            stat_card("Parent Balance", fmt_inr(parent["balance"]), parent["name"], "accent")
+        with c2:
+            stat_card(
+                "Teen Balance",
+                fmt_inr(teen["balance"]),
+                f"Allowance {fmt_inr(teen['monthly_allowance'], decimals=0)}/mo",
+                "positive" if teen["balance"] >= to_paise(1000) else "warning",
+            )
+        with c3:
+            m_cap = usage["monthly_limit"] or to_paise(10000)
+            stat_card(
+                "Teen Month-to-Date",
+                fmt_inr(usage["monthly_spent"]),
+                f"of {fmt_inr(m_cap, decimals=0)} monthly cap",
+                "warning" if usage["monthly_spent"] >= m_cap * 0.8 else "neutral",
+            )
+
         tab_appr, tab_limits, tab_sim, tab_hist = st.tabs(
             ["Approvals", "Limits & Pay", "Simulator", "History"]
         )
     else:
+        c2, c3 = st.columns(2)
+        with c2:
+            stat_card(
+                "My Balance",
+                fmt_inr(teen["balance"]),
+                f"Allowance {fmt_inr(teen['monthly_allowance'], decimals=0)}/mo",
+                "positive" if teen["balance"] >= to_paise(1000) else "warning",
+            )
+        with c3:
+            m_cap = usage["monthly_limit"] or to_paise(10000)
+            stat_card(
+                "Month-to-Date Spend",
+                fmt_inr(usage["monthly_spent"]),
+                f"of {fmt_inr(m_cap, decimals=0)} monthly cap",
+                "warning" if usage["monthly_spent"] >= m_cap * 0.8 else "neutral",
+            )
+
         tab_appr = None
         tab_limits = None
-        tab_sim, tab_hist = st.tabs(["Simulator", "Limits & History"])
-        st.info("Parent approval queue and limit controls are hidden. Switch to Parent and unlock with PIN in the sidebar.")
+        tab_sim, tab_hist = st.tabs(["Spend Request", "History"])
 
     if tab_appr is not None:
         with tab_appr:
@@ -245,8 +290,8 @@ def render_family_view() -> None:
                             st.error(str(exc))
 
     with tab_sim:
-        if not is_unlocked_parent:
-            section_header("My Spending Limits", "Active caps configured by Parent")
+        if not is_parent:
+            section_header("My Spend Summary", "Remaining balance and current spend")
             with st.container(border=True):
                 if usage["daily_limit"] > 0:
                     progress_bar("Daily Spend", usage["daily_spent"], usage["daily_limit"])

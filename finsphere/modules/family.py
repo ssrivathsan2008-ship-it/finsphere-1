@@ -8,19 +8,30 @@ All monetary values are integer paise (1 INR = 100 paise).
 
 from datetime import datetime, timedelta
 import sqlite3
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 import uuid
 
 from finsphere.database.db import (
     execute_query,
     get_idempotent_result,
+    lock_accounts,
     log_audit,
     save_idempotent_result,
     transaction,
 )
-from finsphere.exceptions import InsufficientFunds, InvalidApprovalState
+from finsphere.exceptions import InsufficientFunds, InvalidApprovalState, PermissionDenied
 from finsphere.modules.ai_engine import intelligent_categorize
-from finsphere.modules.auth import AuthContext, require_parent
+from finsphere.modules.auth import (
+    Actor,
+    AuthContext,
+    actor_audit_str,
+    get_accessible_account_ids,
+    require_access_to_account,
+    require_parent,
+    require_role,
+    resolve_service_actor,
+    verify_parent_pin,
+)
 from finsphere.modules.pipeline import (
     check_budget_and_alert,
     emit_post_insert_alerts,
@@ -29,16 +40,87 @@ from finsphere.modules.pipeline import (
 from finsphere.money import fmt_inr
 
 
-def get_family_accounts() -> Dict[str, Any]:
-    parent = execute_query("SELECT * FROM accounts WHERE account_type = 'family_parent'")
-    teen = execute_query("SELECT * FROM accounts WHERE account_type = 'family_teen'")
+def _require_parent_role_and_access(
+    auth: Optional[AuthContext],
+    actor: Optional[Union[Actor, str]],
+    *account_ids: str,
+    pin: Optional[str] = None,
+    require_pin: bool = False,
+) -> Actor:
+    """Enforce parent role (rejecting teen/individual/business_owner), optional PIN, and family_links access."""
+    if require_pin:
+        act = require_parent(auth, actor=actor, pin=pin)
+    elif isinstance(actor, Actor):
+        act = require_role(actor, "parent", "system")
+    elif auth is not None or resolve_service_actor(actor).user_id.startswith("LEGACY-PIN"):
+        act = require_parent(auth, actor=actor, pin=pin)
+    else:
+        act = require_role(resolve_service_actor(actor), "parent", "system")
+
+    for aid in account_ids:
+        if aid:
+            require_access_to_account(act, aid)
+    return act
+
+
+def get_linked_teens(actor: Optional[Actor] = None) -> List[Dict[str, Any]]:
+    """Return teenager accounts accessible to this actor (linked via family_links for parents)."""
+    act = resolve_service_actor(actor)
+    require_role(act, "parent", "teen", "system")
+    if act.role == "system" or act.user_id.startswith("LEGACY-PIN"):
+        return execute_query("SELECT * FROM accounts WHERE account_type = 'family_teen' ORDER BY id ASC")
+    if act.role == "teen":
+        return execute_query(
+            "SELECT * FROM accounts WHERE id = ? AND account_type = 'family_teen'",
+            (act.primary_account_id,),
+        )
+    return execute_query(
+        """SELECT a.*
+           FROM accounts a
+           JOIN family_links fl ON fl.teen_account_id = a.id
+           WHERE fl.parent_user_id = ?
+           ORDER BY a.id ASC""",
+        (act.user_id,),
+    )
+
+
+def get_family_accounts(actor: Optional[Actor] = None) -> Dict[str, Any]:
+    act = resolve_service_actor(actor)
+    require_role(act, "parent", "teen", "system")
+    teens = get_linked_teens(act)
+    parent_rows: List[Dict[str, Any]] = []
+    if act.role == "parent":
+        if act.user_id.startswith("LEGACY-PIN"):
+            parent_rows = execute_query("SELECT * FROM accounts WHERE account_type = 'family_parent'")
+        else:
+            parent_rows = execute_query(
+                "SELECT * FROM accounts WHERE id = ? AND account_type = 'family_parent'",
+                (act.primary_account_id,),
+            )
+    elif act.role == "system":
+        parent_rows = execute_query("SELECT * FROM accounts WHERE account_type = 'family_parent'")
+    elif act.role == "teen":
+        parent_rows = execute_query(
+            """SELECT a.id, a.name, a.account_type
+               FROM accounts a
+               JOIN family_links fl ON fl.parent_account_id = a.id
+               WHERE fl.teen_account_id = ?""",
+            (act.primary_account_id,),
+        )
     return {
-        "parent": parent[0] if parent else None,
-        "teen": teen[0] if teen else None,
+        "parent": parent_rows[0] if parent_rows else None,
+        "teen": teens[0] if teens else None,
+        "teens": teens,
     }
 
 
-def get_category_limits(account_id: str = "ACC-TEEN-01") -> List[Dict[str, Any]]:
+def get_category_limits(
+    account_id: str = "ACC-TEEN-01",
+    actor: Optional[Actor] = None,
+) -> List[Dict[str, Any]]:
+    act = resolve_service_actor(actor)
+    require_role(act, "parent", "teen", "system")
+    require_access_to_account(act, account_id)
     return execute_query(
         "SELECT * FROM category_limits WHERE account_id = ? ORDER BY category ASC",
         (account_id,),
@@ -86,8 +168,14 @@ def _compute_teen_spend_totals(
     }
 
 
-def get_teen_limit_usage(teen_account_id: str = "ACC-TEEN-01") -> Dict[str, Any]:
+def get_teen_limit_usage(
+    teen_account_id: str = "ACC-TEEN-01",
+    actor: Optional[Actor] = None,
+) -> Dict[str, Any]:
     """Return teen spend vs per-tx, daily, monthly, and per-category caps (paise)."""
+    act = resolve_service_actor(actor)
+    require_role(act, "parent", "teen", "system")
+    require_access_to_account(act, teen_account_id)
     rows = execute_query("SELECT * FROM accounts WHERE id = ?", (teen_account_id,))
     if not rows:
         raise ValueError(f"Teen account not found: {teen_account_id}")
@@ -96,7 +184,7 @@ def get_teen_limit_usage(teen_account_id: str = "ACC-TEEN-01") -> Dict[str, Any]
     with transaction() as conn:
         totals = _compute_teen_spend_totals(conn, teen_account_id)
 
-    cat_limits = get_category_limits(teen_account_id)
+    cat_limits = get_category_limits(teen_account_id, actor=act)
     cat_breakdown = []
     for cl in cat_limits:
         cat_name = cl["category"]
@@ -120,10 +208,11 @@ def update_spending_limit(
     account_id: str,
     new_limit: int,
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     auth: Optional[AuthContext] = None,
 ) -> int:
-    require_parent(auth, actor=actor)
+    act = _require_parent_role_and_access(auth, actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     limit_paise = int(new_limit)
     if limit_paise < 0:
         raise ValueError("Spending limit cannot be negative")
@@ -140,7 +229,7 @@ def update_spending_limit(
         conn.execute("UPDATE accounts SET spending_limit = ? WHERE id = ?", (limit_paise, account_id))
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="update_spending_limit",
             entity="account",
             entity_id=account_id,
@@ -154,10 +243,11 @@ def update_daily_limit(
     account_id: str,
     new_limit: int,
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     auth: Optional[AuthContext] = None,
 ) -> int:
-    require_parent(auth, actor=actor)
+    act = _require_parent_role_and_access(auth, actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     limit_paise = int(new_limit)
     if limit_paise < 0:
         raise ValueError("Daily limit cannot be negative")
@@ -174,7 +264,7 @@ def update_daily_limit(
         conn.execute("UPDATE accounts SET daily_limit = ? WHERE id = ?", (limit_paise, account_id))
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="update_daily_limit",
             entity="account",
             entity_id=account_id,
@@ -188,10 +278,11 @@ def update_monthly_limit(
     account_id: str,
     new_limit: int,
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     auth: Optional[AuthContext] = None,
 ) -> int:
-    require_parent(auth, actor=actor)
+    act = _require_parent_role_and_access(auth, actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     limit_paise = int(new_limit)
     if limit_paise < 0:
         raise ValueError("Monthly limit cannot be negative")
@@ -208,7 +299,7 @@ def update_monthly_limit(
         conn.execute("UPDATE accounts SET monthly_limit = ? WHERE id = ?", (limit_paise, account_id))
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="update_monthly_limit",
             entity="account",
             entity_id=account_id,
@@ -223,10 +314,11 @@ def set_category_limit(
     category: str,
     monthly_cap: int,
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     auth: Optional[AuthContext] = None,
 ) -> str:
-    require_parent(auth, actor=actor)
+    act = _require_parent_role_and_access(auth, actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     cap_paise = int(monthly_cap)
     if cap_paise < 0:
         raise ValueError("Category monthly cap cannot be negative")
@@ -259,7 +351,7 @@ def set_category_limit(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="set_category_limit",
             entity="category_limit",
             entity_id=actual_id,
@@ -273,10 +365,11 @@ def update_monthly_allowance(
     account_id: str,
     new_allowance: int,
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     auth: Optional[AuthContext] = None,
 ) -> int:
-    require_parent(auth, actor=actor)
+    act = _require_parent_role_and_access(auth, actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     allowance_paise = int(new_allowance)
     if allowance_paise < 0:
         raise ValueError("Monthly allowance cannot be negative")
@@ -293,7 +386,7 @@ def update_monthly_allowance(
         conn.execute("UPDATE accounts SET monthly_allowance = ? WHERE id = ?", (allowance_paise, account_id))
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="update_monthly_allowance",
             entity="account",
             entity_id=account_id,
@@ -308,17 +401,18 @@ def disburse_allowance(
     teen_account_id: str,
     amount: int,
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     scheduled_monthly: bool = False,
     month_year: Optional[str] = None,
     auth: Optional[AuthContext] = None,
 ) -> Dict[str, Any]:
     """
     Atomically transfers allowance (paise) from parent to teenager account.
-    Requires unlocked Parent role. When scheduled_monthly=True, enforces the
-    last_disbursed_month guard so it cannot be paid twice in the same month.
+    Requires Parent role and family_links authorization. When scheduled_monthly=True,
+    enforces the last_disbursed_month guard so it cannot be paid twice in the same month.
     """
-    require_parent(auth, actor=actor)
+    act = _require_parent_role_and_access(auth, actor, parent_account_id, teen_account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(amount)
     if amount_paise <= 0:
         raise ValueError("Allowance amount must be positive paise")
@@ -330,8 +424,9 @@ def disburse_allowance(
         if cached is not None:
             return cached
 
-        parent = conn.execute("SELECT * FROM accounts WHERE id = ?", (parent_account_id,)).fetchone()
-        teen = conn.execute("SELECT * FROM accounts WHERE id = ?", (teen_account_id,)).fetchone()
+        locked = {row["id"]: row for row in lock_accounts(conn, [parent_account_id, teen_account_id])}
+        parent = locked.get(parent_account_id)
+        teen = locked.get(teen_account_id)
         if not parent or not teen:
             raise ValueError("Parent or teen account not found")
 
@@ -403,7 +498,7 @@ def disburse_allowance(
         }
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="disburse_monthly_allowance" if scheduled_monthly else "disburse_allowance",
             entity="account",
             entity_id=teen_account_id,
@@ -426,11 +521,11 @@ def disburse_monthly_allowance(
     teen_account_id: str = "ACC-TEEN-01",
     month_year: Optional[str] = None,
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     auth: Optional[AuthContext] = None,
 ) -> Dict[str, Any]:
     """Disburse the teen's configured monthly_allowance once per calendar month."""
-    require_parent(auth, actor=actor)
+    _require_parent_role_and_access(auth, actor, parent_account_id, teen_account_id)
     teen_rows = execute_query("SELECT monthly_allowance FROM accounts WHERE id = ?", (teen_account_id,))
     if not teen_rows:
         raise ValueError(f"Teen account not found: {teen_account_id}")
@@ -459,7 +554,7 @@ def request_teen_transaction(
     merchant: Optional[str] = None,
     ttl_hours: int = 48,
     idempotency_key: Optional[str] = None,
-    actor: str = "teen",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> Tuple[bool, str, str]:
     """
     Evaluates a teen transaction (paise) against balance and ALL 4 limit tiers:
@@ -469,6 +564,10 @@ def request_teen_transaction(
     4. Category monthly cap (category_limits)
     Runs duplicate, anomaly, and budget checks and stores a real merchant field.
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "teen", "parent", "system")
+    require_access_to_account(act, teen_account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(amount)
     if amount_paise <= 0:
         raise ValueError("Transaction amount must be positive paise")
@@ -481,10 +580,11 @@ def request_teen_transaction(
         if cached is not None:
             return tuple(cached)
 
-        teen = conn.execute("SELECT * FROM accounts WHERE id = ?", (teen_account_id,)).fetchone()
+        locked = {row["id"]: row for row in lock_accounts(conn, [teen_account_id, parent_account_id])}
+        teen = locked.get(teen_account_id)
         if not teen:
             raise ValueError(f"Teen account not found: {teen_account_id}")
-        parent = conn.execute("SELECT * FROM accounts WHERE id = ?", (parent_account_id,)).fetchone()
+        parent = locked.get(parent_account_id)
         if not parent:
             raise ValueError(f"Parent account not found: {parent_account_id}")
 
@@ -596,7 +696,7 @@ def request_teen_transaction(
                 ]
             log_audit(
                 conn,
-                actor=actor,
+                actor=audit_actor,
                 action="teen_auto_approved_spend",
                 entity="transaction",
                 entity_id=tx_id,
@@ -695,7 +795,7 @@ def request_teen_transaction(
         ]
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="request_teen_approval",
             entity="family_approval",
             entity_id=apr_id,
@@ -760,14 +860,19 @@ def expire_stale_approvals(now_dt: Optional[datetime] = None) -> List[str]:
 def get_pending_approvals(
     parent_account_id: str = "ACC-PARENT-01",
     auth: Optional[AuthContext] = None,
+    actor: Optional[Actor] = None,
 ) -> List[Dict[str, Any]]:
-    """Only an unlocked Parent may view the parent approval queue."""
-    require_parent(auth)
+    """Only a Parent may view the parent approval queue, scoped to linked teens."""
+    act = _require_parent_role_and_access(auth, actor, parent_account_id)
     expire_stale_approvals()
-    return execute_query(
+    rows = execute_query(
         "SELECT * FROM family_approvals WHERE parent_account_id = ? AND status = 'pending' ORDER BY requested_at DESC",
         (parent_account_id,),
     )
+    if act.role == "system" or act.user_id.startswith("LEGACY-PIN"):
+        return rows
+    allowed = set(get_accessible_account_ids(act))
+    return [r for r in rows if r["teen_account_id"] in allowed]
 
 
 def review_approval(
@@ -775,15 +880,17 @@ def review_approval(
     action: str,
     parent_notes: str = "",
     idempotency_key: Optional[str] = None,
-    actor: str = "parent",
+    actor: Optional[Union[Actor, str]] = "parent",
     auth: Optional[AuthContext] = None,
+    pin: Optional[str] = None,
 ) -> bool:
     """
     Atomically reviews a pending approval ('approved' or 'rejected').
-    Requires unlocked Parent role, status='pending', non-expired request,
-    ID-based linked transaction, and re-checks teen balance at approval time.
+    Requires Parent role, parent 4-digit PIN verification, linked teen authorization,
+    status='pending', non-expired request, and re-checks teen balance at approval time.
     """
-    require_parent(auth, actor=actor)
+    act = _require_parent_role_and_access(auth, actor, pin=pin, require_pin=True)
+    audit_actor = actor_audit_str(actor, act)
     if action not in ("approved", "rejected"):
         raise ValueError(f"Invalid approval action: {action!r}")
 
@@ -798,6 +905,8 @@ def review_approval(
         ).fetchone()
         if not appr:
             raise ValueError(f"Approval request not found: {approval_id}")
+        require_access_to_account(act, appr["parent_account_id"])
+        require_access_to_account(act, appr["teen_account_id"])
 
         if appr["status"] != "pending":
             raise InvalidApprovalState(
@@ -834,10 +943,8 @@ def review_approval(
         amount_paise = int(appr["amount"])
 
         if action == "approved":
-            teen = conn.execute(
-                "SELECT * FROM accounts WHERE id = ?",
-                (appr["teen_account_id"],),
-            ).fetchone()
+            locked = lock_accounts(conn, [appr["teen_account_id"]])
+            teen = locked[0] if locked else None
             if not teen:
                 raise ValueError(f"Teen account not found: {appr['teen_account_id']}")
             if teen["balance"] < amount_paise:
@@ -886,7 +993,7 @@ def review_approval(
         )
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action=f"review_approval_{action}",
             entity="family_approval",
             entity_id=approval_id,

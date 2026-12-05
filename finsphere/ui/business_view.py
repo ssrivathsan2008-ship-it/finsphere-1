@@ -10,6 +10,7 @@ import streamlit as st
 
 from finsphere.database.db import execute_insert
 from finsphere.exceptions import InsufficientFunds
+from finsphere.modules.auth import get_active_actor
 from finsphere.modules.business import (
     create_invoice,
     get_business_account,
@@ -20,6 +21,11 @@ from finsphere.modules.business import (
     mark_invoice_paid,
     record_inventory_expense,
     record_sale,
+)
+from finsphere.modules.notifications import (
+    draft_overdue_reminder,
+    is_smtp_enabled,
+    send_reminder_email,
 )
 from finsphere.money import fmt_inr, to_paise
 from finsphere.ui.charts import plot_forecast_chart
@@ -45,6 +51,31 @@ def _aging_label(due_date_str: str, status: str) -> str:
         return f"Due in {delta}d"
     except ValueError:
         return due_date_str
+
+
+@st.dialog("Draft Payment Reminder")
+def _draft_reminder_dialog(invoice_id: str) -> None:
+    actor = get_active_actor()
+    draft = draft_overdue_reminder(invoice_id, actor=actor)
+    st.markdown(f"**{draft['invoice_number']}** · {draft['client_name']} · {fmt_inr(draft['amount'])}")
+    if draft["days_overdue"] > 0:
+        st.caption(f"Overdue by {draft['days_overdue']} day(s). Click the copy icon in the box below to copy.")
+
+    st.code(draft["full_text"], language="text")
+    st.text_area("Editable preview", value=draft["body"], height=180, key=f"rem_preview_{invoice_id}")
+
+    smtp_on = is_smtp_enabled()
+    if smtp_on:
+        to_email = st.text_input("Recipient Email", placeholder="accounts@client.com", key=f"rem_to_{invoice_id}")
+        if st.button("Send Email Reminder", type="primary", use_container_width=True):
+            try:
+                send_reminder_email(to_email, draft["subject"], draft["body"], actor=actor)
+                st.toast(f"Reminder sent to {to_email}")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    else:
+        st.caption("Optional SMTP email sending is DISABLED by default in secrets; FinSphere never sends emails or SMS automatically.")
 
 
 def render_business_view() -> None:
@@ -189,6 +220,9 @@ def render_business_view() -> None:
                                     st.rerun()
                                 except InsufficientFunds as exc:
                                     st.error(str(exc))
+                        if inv["type"] == "receivable" and inv["status"] == "overdue":
+                            if st.button("Draft reminder", key=f"biz_draft_{inv['id']}", use_container_width=True):
+                                _draft_reminder_dialog(inv["id"])
 
         with inv_r:
             section_header("Issue Invoice", "Receivable or payable")

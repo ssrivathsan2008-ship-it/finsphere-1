@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS public.transactions (
     payment_id TEXT DEFAULT NULL,
     idempotency_key TEXT UNIQUE DEFAULT NULL,
     reversal_of TEXT DEFAULT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    external_id TEXT DEFAULT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -175,6 +177,37 @@ CREATE TABLE IF NOT EXISTS public.payments (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS public.upi_payments (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES public.accounts(id) ON DELETE CASCADE,
+    reference_id TEXT NOT NULL UNIQUE,
+    recipient_name TEXT NOT NULL,
+    recipient_upi_id TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    description TEXT NOT NULL,
+    preferred_app TEXT DEFAULT 'Default UPI Intent (Any App)',
+    upi_uri TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    psp_provider TEXT DEFAULT 'Unverified Intent (No PSP)',
+    idempotency_key TEXT UNIQUE DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.csv_import_batches (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES public.accounts(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    file_hash TEXT NOT NULL,
+    total_rows INTEGER NOT NULL DEFAULT 0,
+    imported_count INTEGER NOT NULL DEFAULT 0,
+    duplicate_count INTEGER NOT NULL DEFAULT 0,
+    invalid_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (account_id, file_hash)
+);
+
 -- Enforce append-only semantics on audit_log
 CREATE OR REPLACE FUNCTION public.finsphere_audit_log_immutable()
 RETURNS trigger
@@ -218,6 +251,9 @@ CREATE INDEX IF NOT EXISTS idx_audit_entity ON public.audit_log (entity, entity_
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON public.audit_log (ts);
 CREATE INDEX IF NOT EXISTS idx_payments_account ON public.payments (account_id);
 CREATE INDEX IF NOT EXISTS idx_payments_status ON public.payments (status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_upi_payments_account_status ON public.upi_payments (account_id, status);
+CREATE INDEX IF NOT EXISTS idx_csv_batches_account ON public.csv_import_batches (account_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trans_account_external ON public.transactions (account_id, external_id) WHERE external_id IS NOT NULL;
 
 -- Enable Row Level Security on every table in public and lock down public Data API access.
 -- FinSphere connects server-side via Postgres credentials; anon/authenticated roles have no direct table access.
@@ -235,6 +271,8 @@ ALTER TABLE public.audit_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.idempotency_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.learned_rules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.upi_payments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.csv_import_batches ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
 REVOKE ALL ON FUNCTION public.finsphere_audit_log_immutable() FROM PUBLIC, anon, authenticated;

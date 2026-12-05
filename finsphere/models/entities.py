@@ -42,6 +42,8 @@ class Transaction:
     approval_id: Optional[str] = None
     idempotency_key: Optional[str] = None
     reversal_of: Optional[str] = None
+    source: str = "manual"
+    external_id: Optional[str] = None
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
 
 
@@ -122,3 +124,21 @@ class AIAlert:
     related_id: str = ""
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     status: str = "active"  # 'active', 'dismissed', 'resolved'
+
+
+@dataclass
+class UPIPayment:
+    id: str
+    account_id: str
+    reference_id: str
+    recipient_name: str
+    recipient_upi_id: str
+    amount: int
+    currency: str = "INR"
+    description: str = ""
+    preferred_app: str = "Default UPI Intent (Any App)"
+    upi_uri: str = ""
+    status: str = "PENDING"
+    psp_provider: str = "Unverified Intent (No PSP)"
+    created_at: str = field(default_factory=lambda: datetime.now().isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now().isoformat())

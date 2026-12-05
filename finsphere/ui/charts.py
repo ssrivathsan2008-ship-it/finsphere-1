@@ -324,3 +324,49 @@ def plot_forecast_chart(
         ),
     )
     return _apply_axes(fig, show_y_title=False)
+
+
+def plot_monthly_spending_bar(monthly_summaries: List[Dict[str, Any]]) -> go.Figure:
+    """Grouped bar chart of monthly income vs expenses in INR from paise summaries."""
+    fig = go.Figure()
+    if not monthly_summaries:
+        fig.update_layout(**_BASE_LAYOUT, height=280, margin=dict(l=12, r=12, t=24, b=12))
+        return _apply_axes(fig, show_y_title=False)
+
+    months = [m["month_year"] for m in monthly_summaries]
+    incomes = [from_paise(int(m["income"])) for m in monthly_summaries]
+    expenses = [from_paise(int(m["expense"])) for m in monthly_summaries]
+
+    fig.add_trace(
+        go.Bar(
+            x=months,
+            y=incomes,
+            name="Income",
+            marker=dict(color=TOKENS["positive"]),
+            hovertemplate="%{x}<br>Income: ₹%{y:,.0f}<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Bar(
+            x=months,
+            y=expenses,
+            name="Expenses",
+            marker=dict(color=TOKENS["accent"]),
+            hovertemplate="%{x}<br>Expenses: ₹%{y:,.0f}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        **_BASE_LAYOUT,
+        barmode="group",
+        height=300,
+        margin=dict(l=12, r=12, t=32, b=12),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1,
+            font=dict(size=11, color=TOKENS["text_secondary"]),
+        ),
+    )
+    return _apply_axes(fig, show_y_title=False)

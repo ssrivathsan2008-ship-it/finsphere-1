@@ -10,27 +10,52 @@ All monetary values are integer paise (1 INR = 100 paise).
 
 from collections import defaultdict
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 import uuid
 
 from finsphere.database.db import (
     execute_query,
     get_idempotent_result,
+    lock_accounts,
     log_audit,
     save_idempotent_result,
     transaction,
 )
 from finsphere.exceptions import InsufficientFunds
 from finsphere.modules.ai_engine import detect_shortfall, forecast_cash_flow
+from finsphere.modules.auth import (
+    Actor,
+    actor_audit_str,
+    require_access_to_account,
+    require_role,
+    resolve_service_actor,
+)
 from finsphere.modules.pipeline import emit_post_insert_alerts, evaluate_pre_insert_flags
 
 
-def get_business_account(account_id: str = "ACC-BIZ-01") -> Optional[Dict[str, Any]]:
+def _require_business_access(actor: Optional[Union[Actor, str]], account_id: str) -> Actor:
+    act = resolve_service_actor(actor)
+    if act.user_id != "LEGACY-PIN-PARENT":
+        require_role(act, "business_owner", "system")
+    require_access_to_account(act, account_id)
+    return act
+
+
+def get_business_account(
+    account_id: str = "ACC-BIZ-01",
+    actor: Optional[Actor] = None,
+) -> Optional[Dict[str, Any]]:
+    _require_business_access(actor, account_id)
     rows = execute_query("SELECT * FROM accounts WHERE id = ?", (account_id,))
     return rows[0] if rows else None
 
 
-def get_business_transactions(account_id: str = "ACC-BIZ-01", limit: int = 100) -> List[Dict[str, Any]]:
+def get_business_transactions(
+    account_id: str = "ACC-BIZ-01",
+    limit: int = 100,
+    actor: Optional[Actor] = None,
+) -> List[Dict[str, Any]]:
+    _require_business_access(actor, account_id)
     return execute_query(
         "SELECT * FROM transactions WHERE account_id = ? ORDER BY date DESC LIMIT ?",
         (account_id, limit),
@@ -45,8 +70,10 @@ def record_sale(
     category: str = "Client Revenue",
     payment_method: str = "Bank Transfer",
     idempotency_key: Optional[str] = None,
-    actor: str = "business",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> str:
+    act = _require_business_access(actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(amount)
     if amount_paise <= 0:
         raise ValueError("Sale amount must be positive paise")
@@ -56,7 +83,8 @@ def record_sale(
         if cached is not None:
             return cached
 
-        acc = conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        locked = lock_accounts(conn, [account_id])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {account_id}")
 
@@ -104,7 +132,7 @@ def record_sale(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="record_sale",
             entity="transaction",
             entity_id=tx_id,
@@ -122,9 +150,11 @@ def record_inventory_expense(
     unit_cost: int,
     supplier_name: str,
     idempotency_key: Optional[str] = None,
-    actor: str = "business",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> str:
     """Atomically records an inventory purchase (paise), updates stock, and debits account."""
+    act = _require_business_access(actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     qty = int(quantity)
     unit_paise = int(unit_cost)
     if qty <= 0 or unit_paise <= 0:
@@ -140,7 +170,8 @@ def record_inventory_expense(
         if cached is not None:
             return cached
 
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        locked = lock_accounts(conn, [account_id])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {account_id}")
         if acc["balance"] < total_cost:
@@ -213,7 +244,7 @@ def record_inventory_expense(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="record_inventory_expense",
             entity="inventory",
             entity_id=inv_id or tx_id,
@@ -223,7 +254,11 @@ def record_inventory_expense(
         return tx_id
 
 
-def get_inventory_items(account_id: str = "ACC-BIZ-01") -> List[Dict[str, Any]]:
+def get_inventory_items(
+    account_id: str = "ACC-BIZ-01",
+    actor: Optional[Actor] = None,
+) -> List[Dict[str, Any]]:
+    _require_business_access(actor, account_id)
     return execute_query(
         "SELECT * FROM business_inventory WHERE account_id = ? ORDER BY quantity ASC",
         (account_id,),
@@ -266,7 +301,9 @@ def get_invoices(
     account_id: str = "ACC-BIZ-01",
     inv_type: Optional[str] = None,
     as_of_date: Optional[str] = None,
+    actor: Optional[Actor] = None,
 ) -> List[Dict[str, Any]]:
+    _require_business_access(actor, account_id)
     _refresh_overdue_invoices(account_id, as_of_date=as_of_date)
     if inv_type:
         return execute_query(
@@ -288,8 +325,10 @@ def create_invoice(
     inv_type: str = "receivable",
     description: str = "",
     idempotency_key: Optional[str] = None,
-    actor: str = "business",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> str:
+    act = _require_business_access(actor, account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(amount)
     if amount_paise <= 0:
         raise ValueError("Invoice amount must be positive paise")
@@ -301,7 +340,8 @@ def create_invoice(
         if cached is not None:
             return cached
 
-        acc = conn.execute("SELECT id FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        locked = lock_accounts(conn, [account_id])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {account_id}")
 
@@ -314,7 +354,7 @@ def create_invoice(
         )
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="create_invoice",
             entity="invoice",
             entity_id=inv_id,
@@ -327,8 +367,12 @@ def create_invoice(
 def mark_invoice_paid(
     invoice_id: str,
     idempotency_key: Optional[str] = None,
-    actor: str = "business",
+    actor: Optional[Union[Actor, str]] = None,
 ) -> bool:
+    act = resolve_service_actor(actor)
+    if act.user_id != "LEGACY-PIN-PARENT":
+        require_role(act, "business_owner", "system")
+    audit_actor = actor_audit_str(actor, act)
     with transaction() as conn:
         cached = get_idempotent_result(conn, idempotency_key, "business.mark_invoice_paid")
         if cached is not None:
@@ -337,11 +381,13 @@ def mark_invoice_paid(
         inv = conn.execute("SELECT * FROM business_invoices WHERE id = ?", (invoice_id,)).fetchone()
         if not inv:
             raise ValueError(f"Invoice not found: {invoice_id}")
+        require_access_to_account(act, inv["account_id"])
         if inv["status"] == "paid":
             raise ValueError(f"Invoice {invoice_id} is already paid")
 
         amt = int(inv["amount"])
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (inv["account_id"],)).fetchone()
+        locked = lock_accounts(conn, [inv["account_id"]])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {inv['account_id']}")
 
@@ -430,7 +476,7 @@ def mark_invoice_paid(
 
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="mark_invoice_paid",
             entity="invoice",
             entity_id=invoice_id,
@@ -440,10 +486,13 @@ def mark_invoice_paid(
         return True
 
 
-def get_cash_flow_metrics(account_id: str = "ACC-BIZ-01") -> Dict[str, Any]:
+def get_cash_flow_metrics(
+    account_id: str = "ACC-BIZ-01",
+    actor: Optional[Actor] = None,
+) -> Dict[str, Any]:
     """Computes total revenue, expenses, receivables/payables, forecast, and shortfall (all paise)."""
-    txs = get_business_transactions(account_id, limit=500)
-    invoices = get_invoices(account_id)
+    txs = get_business_transactions(account_id, limit=500, actor=actor)
+    invoices = get_invoices(account_id, actor=actor)
 
     total_sales = sum(
         int(t["amount"])
@@ -475,7 +524,7 @@ def get_cash_flow_metrics(account_id: str = "ACC-BIZ-01") -> Dict[str, Any]:
 
     sorted_daily = sorted(daily_flows.items(), key=lambda x: x[0])
 
-    acc = get_business_account(account_id)
+    acc = get_business_account(account_id, actor=actor)
     curr_balance = int(acc["balance"]) if acc else 0
 
     unpaid_invoices = [i for i in invoices if i["status"] in ("pending", "overdue")]

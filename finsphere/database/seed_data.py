@@ -10,7 +10,13 @@ import sqlite3
 from datetime import datetime, timedelta
 
 from finsphere.database.db import log_audit
-from finsphere.modules.auth import DEFAULT_PARENT_PIN, DEFAULT_TEEN_PIN, hash_pin
+from finsphere.modules.auth import (
+    DEFAULT_PARENT_PIN,
+    DEFAULT_TEEN_PIN,
+    DEMO_USERS_SEED,
+    hash_password,
+    hash_pin,
+)
 from finsphere.money import to_paise
 
 
@@ -52,6 +58,36 @@ def populate_seed_data(conn: sqlite3.Connection) -> None:
         """INSERT INTO profiles (id, account_id, role, display_name, pin_hash, pin_salt, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)""",
         profiles,
+    )
+
+    # 1b-2. Stage 2 Demo Users (one per role, bcrypt passwords) & family_links
+    demo_users = [
+        (
+            u["id"],
+            u["username"],
+            u["email"],
+            u["display_name"],
+            u["role"],
+            hash_password(u["password"]),
+            u["primary_account_id"],
+            0,
+            None,
+            now.isoformat(),
+        )
+        for u in DEMO_USERS_SEED
+    ]
+    cursor.executemany(
+        """INSERT INTO app_users
+           (id, username, email, display_name, role, password_hash, primary_account_id,
+            failed_login_attempts, locked_until, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        demo_users,
+    )
+    cursor.execute(
+        """INSERT INTO family_links
+           (id, parent_user_id, teen_user_id, parent_account_id, teen_account_id, created_at)
+           VALUES (?, 'USR-PARENT', 'USR-TEEN', 'ACC-PARENT-01', 'ACC-TEEN-01', ?)""",
+        ("FLINK-01", now.isoformat()),
     )
 
     # 1c. Teen Category Limits
@@ -250,7 +286,8 @@ def populate_seed_data(conn: sqlite3.Connection) -> None:
         ))
         t_id += 1
 
-    # Reconcile seed opening balances so SUM(completed ledger rows) == accounts.balance
+    # Reconcile seed opening balances so EVERY account has an opening-balance ledger row
+    # and SUM(completed ledger rows) == accounts.balance (zero drift in ledger_check).
     completed_sums = {acc_id: 0 for acc_id in target_balances}
     for row in txs:
         if row[7] == "completed":
@@ -259,26 +296,25 @@ def populate_seed_data(conn: sqlite3.Connection) -> None:
     open_date = (now - timedelta(days=35)).strftime("%Y-%m-%d %H:%M:%S")
     for idx, (acc_id, target_bal) in enumerate(target_balances.items(), start=1):
         diff = target_bal - completed_sums[acc_id]
-        if diff != 0:
-            txs.append((
-                f"TX-OPEN-{idx:04d}",
-                acc_id,
-                open_date,
-                "Opening Balance Carryforward",
-                diff,
-                "Opening Balance",
-                "opening",
-                "completed",
-                "FinSphere Ledger",
-                "FinSphere Ledger",
-                "Bank Transfer",
-                0,
-                0,
-                None,
-                None,
-                None,
-                open_date,
-            ))
+        txs.append((
+            f"TX-OPEN-{idx:04d}",
+            acc_id,
+            open_date,
+            "Opening Balance Carryforward",
+            diff,
+            "Opening Balance",
+            "opening",
+            "completed",
+            "FinSphere Ledger",
+            "FinSphere Ledger",
+            "Bank Transfer",
+            0,
+            0,
+            None,
+            None,
+            None,
+            open_date,
+        ))
 
     cursor.executemany(
         """INSERT INTO transactions

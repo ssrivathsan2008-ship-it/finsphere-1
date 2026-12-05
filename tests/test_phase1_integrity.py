@@ -8,12 +8,13 @@ Phase 1 Data Integrity Acceptance Tests:
 - Append-only audit log and reversal ledger rows
 """
 
-import sqlite3
+from datetime import date, datetime
+from decimal import Decimal
 import pytest
 
 from finsphere.database import db
 from finsphere.database.db import execute_query
-from finsphere.exceptions import InsufficientFunds, InvalidApprovalState
+from finsphere.exceptions import DatabaseConnectionError, InsufficientFunds, InvalidApprovalState
 from finsphere.modules.business import (
     create_invoice,
     mark_invoice_paid,
@@ -240,12 +241,55 @@ def test_audit_log_append_only_and_reversal_rows():
     audits = execute_query("SELECT * FROM audit_log WHERE entity_id IN (?, ?)", (res["id"], rev["id"]))
     assert len(audits) == 2
 
-    with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+    with pytest.raises(db.DatabaseError, match="append-only"):
         with db.transaction() as conn:
             conn.execute("DELETE FROM audit_log WHERE id = ?", (audits[0]["id"],))
 
-    with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+    with pytest.raises(db.DatabaseError, match="append-only"):
         with db.transaction() as conn:
             conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = ?", (audits[0]["id"],))
 
+    # Verify transactions ledger immutability triggers (no delete, no amount/account change)
+    with pytest.raises(db.DatabaseError, match="append-only|immutable"):
+        with db.transaction() as conn:
+            conn.execute("UPDATE transactions SET amount = ? WHERE id = ?", (999999, res["id"]))
+
+    with pytest.raises(db.DatabaseError, match="append-only|immutable"):
+        with db.transaction() as conn:
+            conn.execute("UPDATE transactions SET account_id = 'ACC-BIZ-01' WHERE id = ?", (res["id"],))
+
+    with pytest.raises(db.DatabaseError, match="append-only|immutable"):
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM transactions WHERE id = ?", (res["id"],))
+
+    # Verify ledger_check view shows 0 drift across all accounts after seed + transactions + reversals
+    drift_rows = execute_query("SELECT * FROM ledger_check WHERE drift <> 0")
+    assert drift_rows == []
+    check_rows = execute_query("SELECT * FROM ledger_check")
+    assert len(check_rows) >= 4
+    assert all(r["balance"] == r["ledger_sum"] and r["drift"] == 0 for r in check_rows)
+
     assert_all_accounts_balanced()
+
+
+def test_central_value_normalization_and_friendly_db_errors(monkeypatch):
+    normalized = db._normalize_row({
+        "dt": datetime(2026, 12, 5, 6, 30, 0),
+        "d": date(2026, 12, 5),
+        "sum_int": Decimal("42000"),
+        "avg_float": Decimal("125.75"),
+    })
+    assert normalized == {
+        "dt": "2026-12-05T06:30:00",
+        "d": "2026-12-05",
+        "sum_int": 42000,
+        "avg_float": 125.75,
+    }
+    assert isinstance(normalized["sum_int"], int)
+
+    monkeypatch.setattr(db, "_OVERRIDE_DB_PATH", None)
+    monkeypatch.delenv("FINSPHERE_DB_PATH", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(db, "_read_secrets_database_url", lambda: None)
+    with pytest.raises(DatabaseConnectionError, match="Postgres URI missing"):
+        db.verify_database_connection()

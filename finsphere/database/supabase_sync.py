@@ -13,6 +13,8 @@ from finsphere.database.db import SECRETS_PATH, execute_query
 
 SYNC_TABLES_IN_ORDER: List[Tuple[str, str]] = [
     ("accounts", "id"),
+    ("app_users", "id"),
+    ("family_links", "id"),
     ("profiles", "id"),
     ("category_limits", "id"),
     ("budgets", "id"),
@@ -22,8 +24,13 @@ SYNC_TABLES_IN_ORDER: List[Tuple[str, str]] = [
     ("business_invoices", "id"),
     ("business_inventory", "id"),
     ("ai_alerts", "id"),
+    ("notifications", "id"),
     ("learned_rules", "id"),
     ("payments", "id"),
+    ("payment_attempts", "id"),
+    ("feed_events", "id"),
+    ("upi_payments", "id"),
+    ("csv_import_batches", "id"),
     ("idempotency_keys", "key"),
     ("audit_log", "id"),
 ]

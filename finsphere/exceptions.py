@@ -17,3 +17,11 @@ class InvalidApprovalState(FinSphereError):
 
 class InvalidStateTransition(FinSphereError):
     """Raised when an illegal payment/transaction state transition is attempted."""
+
+
+class DatabaseConnectionError(FinSphereError):
+    """Raised when the configured database is missing or unreachable."""
+
+
+class PermissionDenied(PermissionError):
+    """Raised when an actor lacks role or account ownership permissions."""

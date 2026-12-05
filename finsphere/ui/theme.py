@@ -52,6 +52,23 @@ html, body, [data-testid="stAppViewContainer"], .stApp {
     background-color: var(--fs-bg) !important;
     color: var(--fs-text-primary) !important;
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+    overflow-x: hidden !important;
+    max-width: 100vw !important;
+}
+
+[data-testid="stMain"], [data-testid="stMainBlockContainer"], .block-container {
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+}
+
+/* Container-scoped scrolling for tables, code blocks, and charts */
+[data-testid="stDataFrame"],
+[data-testid="stTable"],
+[data-testid="stCode"],
+pre {
+    max-width: 100% !important;
+    overflow-x: auto !important;
+    box-sizing: border-box !important;
 }
 
 .fs-num, .fs-hero-val, .fs-stat-val, .fs-pill, .fs-alert-amt, .fs-row-amt, [data-testid="stDataFrame"] {
@@ -67,13 +84,22 @@ html, body, [data-testid="stAppViewContainer"], .stApp {
 header[data-testid="stHeader"] {
     background: transparent !important;
     border: none !important;
-    height: 3rem !important;
+    height: 3.25rem !important;
 }
 
-[data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapseButton"] {
+[data-testid="stExpandSidebarButton"],
+[data-testid="stExpandSidebarButton"] button,
+[data-testid="stSidebarCollapseButton"],
+[data-testid="stSidebarCollapseButton"] button {
     color: var(--fs-text-primary) !important;
     visibility: visible !important;
     display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    min-width: 44px !important;
+    min-height: 44px !important;
+    width: 44px !important;
+    height: 44px !important;
 }
 
 /* Style Streamlit native bordered containers as FinSphere surface cards */
@@ -149,28 +175,39 @@ header[data-testid="stHeader"] {
 .fs-sidebar-count-warn { color: var(--fs-warning); }
 .fs-sidebar-count-neg { color: var(--fs-negative); }
 
-/* Controls & buttons */
-.stButton > button, .stFormSubmitButton > button {
+/* Controls & buttons (>= 44px accessible tap targets) */
+.stButton > button,
+.stFormSubmitButton > button,
+.stDownloadButton > button,
+[data-testid="stLinkButton"] > a {
     background-color: var(--fs-raised) !important;
     color: var(--fs-text-primary) !important;
     border: 1px solid var(--fs-border-strong) !important;
     border-radius: var(--fs-radius-control) !important;
     font-size: 13px !important;
     font-weight: 500 !important;
-    padding: 0.5rem 0.9rem !important;
+    min-height: 44px !important;
+    padding: 0.55rem 0.9rem !important;
     transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease !important;
 }
-.stButton > button:hover, .stFormSubmitButton > button:hover {
+.stButton > button:hover,
+.stFormSubmitButton > button:hover,
+.stDownloadButton > button:hover,
+[data-testid="stLinkButton"] > a:hover {
     background-color: #202531 !important;
     border-color: rgba(108, 140, 255, 0.45) !important;
 }
-.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
+.stButton > button[kind="primary"],
+.stFormSubmitButton > button[kind="primary"],
+[data-testid="stLinkButton"] > a[kind="primary"] {
     background-color: var(--fs-accent) !important;
     color: #0B0D12 !important;
     border-color: var(--fs-accent) !important;
     font-weight: 600 !important;
 }
-.stButton > button[kind="primary"]:hover, .stFormSubmitButton > button[kind="primary"]:hover {
+.stButton > button[kind="primary"]:hover,
+.stFormSubmitButton > button[kind="primary"]:hover,
+[data-testid="stLinkButton"] > a[kind="primary"]:hover {
     background-color: #829EFF !important;
     border-color: #829EFF !important;
 }
@@ -182,22 +219,49 @@ div[data-baseweb="textarea"] > div {
     border-color: var(--fs-border-strong) !important;
     border-radius: var(--fs-radius-control) !important;
     color: var(--fs-text-primary) !important;
+    min-height: 44px !important;
+}
+
+[data-testid="stSidebar"] [role="radiogroup"] label,
+[data-testid="stCheckbox"] label,
+[data-testid="stRadio"] label {
+    min-height: 44px !important;
+    display: flex !important;
+    align-items: center !important;
 }
 
 [data-testid="stTabs"] [role="tablist"] {
     gap: 8px;
     border-bottom: 1px solid var(--fs-border);
     padding-bottom: 4px;
+    overflow-x: auto !important;
+    flex-wrap: nowrap !important;
+    max-width: 100% !important;
+    -webkit-overflow-scrolling: touch;
 }
-[data-testid="stTabs"] button[role="tab"] {
+[data-testid="stTabs"] [role="tab"],
+[data-testid="stTabs"] [data-testid="stTab"],
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
     border-radius: var(--fs-radius-control) !important;
     color: var(--fs-text-secondary) !important;
     font-size: 13px !important;
     font-weight: 500 !important;
+    height: 44px !important;
+    min-height: 44px !important;
     padding: 8px 14px !important;
+    flex: 0 0 auto !important;
+    white-space: nowrap !important;
+    display: inline-flex !important;
+    align-items: center !important;
     transition: color 150ms ease, background-color 150ms ease !important;
 }
-[data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
+[data-testid="stExpander"] summary,
+[data-testid="stFileUploaderDropzone"] button,
+[data-testid="stNumberInput"] button {
+    min-height: 44px !important;
+    min-width: 44px !important;
+}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
     background-color: var(--fs-raised) !important;
     color: var(--fs-text-primary) !important;
 }
@@ -657,13 +721,33 @@ div[data-baseweb="textarea"] > div {
 
 /* Mobile Responsiveness (390px and narrow screens) */
 @media (max-width: 640px) {
+    html, body, [data-testid="stAppViewContainer"], .stApp, [data-testid="stMain"] {
+        overflow-x: hidden !important;
+        max-width: 100vw !important;
+    }
     .block-container {
-        padding-left: 0.9rem !important;
-        padding-right: 0.9rem !important;
-        padding-top: 3.5rem !important;
+        padding-left: 0.75rem !important;
+        padding-right: 0.75rem !important;
+        padding-top: 3.75rem !important;
+        max-width: 100% !important;
+    }
+    header[data-testid="stHeader"] {
+        background-color: rgba(11, 13, 18, 0.92) !important;
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--fs-border) !important;
+    }
+    /* Force Streamlit columns to stack cleanly at 390px */
+    [data-testid="stHorizontalBlock"] {
+        flex-direction: column !important;
+        gap: 10px !important;
+    }
+    [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        width: 100% !important;
+        flex: 1 1 100% !important;
+        min-width: 0 !important;
     }
     .fs-hero-val {
-        font-size: 32px;
+        font-size: 30px;
     }
     .fs-stat-val {
         font-size: 22px;
@@ -676,19 +760,38 @@ div[data-baseweb="textarea"] > div {
         align-items: flex-start;
         gap: 4px;
     }
-    .fs-card, .fs-hero-card, .fs-stat-card, [data-testid="stVerticalBlockBorderWrapper"] {
-        padding: 14px 16px !important;
+    .fs-card, .fs-hero-card, .fs-stat-card, .fs-appr-card, .fs-banner-warning, [data-testid="stVerticalBlockBorderWrapper"] {
+        padding: 14px 14px !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
     }
     [data-testid="stTabs"] [role="tablist"] {
         gap: 4px;
     }
-    [data-testid="stTabs"] button[role="tab"] {
+    [data-testid="stTabs"] [role="tab"] {
         font-size: 12px !important;
-        padding: 6px 10px !important;
+        padding: 8px 10px !important;
+        height: 44px !important;
+        min-height: 44px !important;
     }
     .fs-tx-row {
         flex-direction: column;
         align-items: flex-start;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+    }
+    .fs-tx-desc, .fs-appr-merchant, .fs-alert-msg, .fs-banner-desc, .fs-goal-title {
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+        word-break: break-word !important;
+    }
+    .fs-goal-card {
+        flex-wrap: wrap;
+        gap: 12px;
+    }
+    .js-plotly-plot, .plot-container, [data-testid="stPlotlyChart"] {
+        max-width: 100% !important;
+        overflow-x: hidden !important;
     }
 }
 </style>

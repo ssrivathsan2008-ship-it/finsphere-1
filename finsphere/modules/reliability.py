@@ -11,17 +11,27 @@ All monetary values are integer paise (1 INR = 100 paise).
 
 from datetime import datetime, timedelta
 import sqlite3
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Union
 import uuid
 
 from finsphere.database.db import (
     execute_query,
     get_idempotent_result,
+    lock_accounts,
     log_audit,
     save_idempotent_result,
     transaction,
 )
 from finsphere.exceptions import InsufficientFunds, InvalidStateTransition
+from finsphere.modules.auth import (
+    Actor,
+    actor_audit_str,
+    get_accessible_account_ids,
+    get_active_actor,
+    require_access_to_account,
+    require_role,
+    resolve_service_actor,
+)
 from finsphere.modules.pipeline import upsert_alert
 from finsphere.money import fmt_inr, to_paise
 
@@ -34,15 +44,30 @@ VALID_TRANSITIONS: Dict[str, Set[str]] = {
 }
 
 
-def get_payments(account_id: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+def get_payments(
+    account_id: Optional[str] = None,
+    limit: int = 100,
+    actor: Optional[Actor] = None,
+) -> List[Dict[str, Any]]:
+    act = resolve_service_actor(actor)
     if account_id:
+        require_access_to_account(act, account_id)
         return execute_query(
             "SELECT * FROM payments WHERE account_id = ? ORDER BY created_at DESC LIMIT ?",
             (account_id, limit),
         )
+    if act.role == "system" or act.user_id.startswith("LEGACY-PIN"):
+        return execute_query(
+            "SELECT * FROM payments ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        )
+    allowed = list(get_accessible_account_ids(act))
+    if not allowed:
+        return []
+    placeholders = ", ".join(["?"] * len(allowed))
     return execute_query(
-        "SELECT * FROM payments ORDER BY created_at DESC LIMIT ?",
-        (limit,),
+        f"SELECT * FROM payments WHERE account_id IN ({placeholders}) ORDER BY created_at DESC LIMIT ?",
+        (*allowed, limit),
     )
 
 
@@ -72,12 +97,16 @@ def initiate_payment(
     payment_method: str = "UPI",
     max_attempts: int = 3,
     idempotency_key: Optional[str] = None,
-    actor: str = "system",
+    actor: Optional[Union[Actor, str]] = "system",
 ) -> Dict[str, Any]:
     """
     Create a payment and linked ledger transaction in 'initiated' state.
     Does NOT modify account balance (balance changes only on 'completed').
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    require_access_to_account(act, account_id)
+    audit_actor = actor_audit_str(actor, act)
     amount_paise = int(amount)
     if amount_paise == 0:
         raise ValueError("Payment amount cannot be zero")
@@ -150,7 +179,7 @@ def initiate_payment(
         }
         log_audit(
             conn,
-            actor=actor,
+            actor=audit_actor,
             action="payment_initiated",
             entity="payment",
             entity_id=pay_id,
@@ -182,7 +211,8 @@ def _transition_in_conn(
     tx_id = pay["tx_id"]
 
     if target_status == "completed":
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (pay["account_id"],)).fetchone()
+        locked = lock_accounts(conn, [pay["account_id"]])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {pay['account_id']}")
         if amount_paise < 0 and int(acc["balance"]) < abs(amount_paise):
@@ -206,7 +236,8 @@ def _transition_in_conn(
         )
     elif target_status == "reversed":
         # Post offsetting reversal row while keeping original completed ledger row untouched
-        acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (pay["account_id"],)).fetchone()
+        locked = lock_accounts(conn, [pay["account_id"]])
+        acc = locked[0] if locked else None
         if not acc:
             raise ValueError(f"Account not found: {pay['account_id']}")
         rev_amount = -amount_paise
@@ -298,10 +329,15 @@ def transition_payment(
     error_message: str = "",
     failure_mode: Optional[str] = None,
     next_retry_at: Optional[str] = None,
-    actor: str = "system",
+    actor: Optional[Union[Actor, str]] = "system",
 ) -> Dict[str, Any]:
     """Execute one legal payment state machine transition inside an atomic transaction."""
+    act = resolve_service_actor(actor)
+    audit_actor = actor_audit_str(actor, act)
     with transaction() as conn:
+        pay = conn.execute("SELECT account_id FROM payments WHERE id = ?", (payment_id,)).fetchone()
+        if pay:
+            require_access_to_account(act, pay["account_id"])
         return _transition_in_conn(
             conn,
             payment_id=payment_id,
@@ -309,7 +345,7 @@ def transition_payment(
             error_message=error_message,
             failure_mode=failure_mode,
             next_retry_at=next_retry_at,
-            actor=actor,
+            actor=audit_actor,
         )
 
 
@@ -357,7 +393,7 @@ def simulate_failure(
     amount: Optional[int] = None,
     description: Optional[str] = None,
     idempotency_key: Optional[str] = None,
-    actor: str = "simulator",
+    actor: Optional[Union[Actor, str]] = "simulator",
 ) -> Dict[str, Any]:
     """
     Simulate payment failures safely while preserving ledger consistency:
@@ -367,6 +403,10 @@ def simulate_failure(
     - 'duplicate_webhook': delivers identical webhook twice with same idempotency_key,
       resulting in exactly one completed transaction
     """
+    act = resolve_service_actor(actor)
+    require_role(act, "individual", "parent", "business_owner", "system")
+    require_access_to_account(act, account_id)
+    audit_actor = actor_audit_str(actor, act)
     amt = int(amount) if amount is not None else -to_paise(1250)
     if mode not in ("timeout", "crash_mid_write", "duplicate_webhook"):
         raise ValueError(f"Unsupported failure simulation mode: {mode!r}")
@@ -512,12 +552,14 @@ def retry_failed(
     base_delay_seconds: float = 2.0,
     now_dt: Optional[datetime] = None,
     simulate_transient_error: bool = False,
-    actor: str = "retry_worker",
+    actor: Optional[Union[Actor, str]] = "retry_worker",
 ) -> Dict[str, Any]:
     """
     Retries failed payments with exponential backoff and max_attempts enforcement.
     Every attempt is recorded in audit_log.
     """
+    act = resolve_service_actor(actor) if isinstance(actor, Actor) or get_active_actor() is not None else None
+    audit_actor = actor_audit_str(actor, act)
     ref = now_dt or datetime.now()
     ref_iso = ref.isoformat()
 
@@ -526,10 +568,15 @@ def retry_failed(
             "SELECT * FROM payments WHERE id = ? AND status = 'failed'",
             (payment_id,),
         )
+        if act is not None and candidates:
+            require_access_to_account(act, candidates[0]["account_id"])
     else:
         candidates = execute_query(
             "SELECT * FROM payments WHERE status = 'failed' ORDER BY created_at ASC"
         )
+        if act is not None and act.role != "system":
+            allowed = set(get_accessible_account_ids(act))
+            candidates = [c for c in candidates if c["account_id"] in allowed]
 
     summary: Dict[str, Any] = {
         "retried": [],
@@ -547,7 +594,7 @@ def retry_failed(
             with transaction() as conn:
                 log_audit(
                     conn,
-                    actor=actor,
+                    actor=audit_actor,
                     action="retry_exhausted",
                     entity="payment",
                     entity_id=pid,
@@ -576,14 +623,14 @@ def retry_failed(
             )
             log_audit(
                 conn,
-                actor=actor,
+                actor=audit_actor,
                 action="retry_attempt",
                 entity="payment",
                 entity_id=pid,
                 details={"attempt": new_attempt, "max_attempts": max_attempts, "backoff_seconds": backoff_seconds},
             )
 
-            _transition_in_conn(conn, pid, "pending", actor=actor)
+            _transition_in_conn(conn, pid, "pending", actor=audit_actor)
 
             if simulate_transient_error:
                 _transition_in_conn(
@@ -592,16 +639,26 @@ def retry_failed(
                     "failed",
                     error_message=f"Retry attempt {new_attempt} failed (transient error)",
                     next_retry_at=next_retry_iso,
-                    actor=actor,
+                    actor=audit_actor,
+                )
+                conn.execute(
+                    """INSERT INTO payment_attempts (id, payment_id, attempt_number, status, error_message, attempted_at)
+                       VALUES (?, ?, ?, 'failed', ?, ?)""",
+                    (f"ATT-{uuid.uuid4().hex[:8].upper()}", pid, new_attempt, f"Retry attempt {new_attempt} failed (transient error)", ref_iso),
                 )
                 summary["failed"].append({"id": pid, "attempt": new_attempt, "next_retry_at": next_retry_iso})
                 continue
 
             try:
-                _transition_in_conn(conn, pid, "completed", actor=actor)
+                _transition_in_conn(conn, pid, "completed", actor=audit_actor)
+                conn.execute(
+                    """INSERT INTO payment_attempts (id, payment_id, attempt_number, status, error_message, attempted_at)
+                       VALUES (?, ?, ?, 'completed', '', ?)""",
+                    (f"ATT-{uuid.uuid4().hex[:8].upper()}", pid, new_attempt, ref_iso),
+                )
                 log_audit(
                     conn,
-                    actor=actor,
+                    actor=audit_actor,
                     action="retry_succeeded",
                     entity="payment",
                     entity_id=pid,
@@ -615,11 +672,16 @@ def retry_failed(
                     "failed",
                     error_message=str(exc),
                     next_retry_at=next_retry_iso,
-                    actor=actor,
+                    actor=audit_actor,
+                )
+                conn.execute(
+                    """INSERT INTO payment_attempts (id, payment_id, attempt_number, status, error_message, attempted_at)
+                       VALUES (?, ?, ?, 'failed', ?, ?)""",
+                    (f"ATT-{uuid.uuid4().hex[:8].upper()}", pid, new_attempt, str(exc), ref_iso),
                 )
                 log_audit(
                     conn,
-                    actor=actor,
+                    actor=audit_actor,
                     action="retry_failed",
                     entity="payment",
                     entity_id=pid,
